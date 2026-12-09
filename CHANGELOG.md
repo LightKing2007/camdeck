@@ -2,6 +2,11 @@
 
 All notable changes to **CamDeck** will be documented in this file.
 
+## [1.5.0] - 2026-12-09
+
+### Added
+- **Manual Rotation & Flip (macOS & Windows)**: Added `0°` / `90°` / `180°` / `270°` clockwise rotation (shortcut `R`), horizontal mirror flip, and vertical flip applied consistently to both live preview and saved photos (including rotated dimensions in `metadata.csv`, user preferences, and presets).
+
 ## [1.4.2] - 2026-12-09
 
 ### Fixed

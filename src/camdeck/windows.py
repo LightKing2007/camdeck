@@ -49,6 +49,8 @@ STABILIZE_MAX_WINDOW = 0.65
 OVERLAY_MODES = ("无", "中心十字", "九宫格", "1:1 方框")
 ZOOM_MODES = ("1× 全景", "2× 中心", "4× 中心", "8× 中心")
 ZOOM_FACTORS = {"1× 全景": 1, "2× 中心": 2, "4× 中心": 4, "8× 中心": 8}
+ROTATION_MODES = ("0°", "90°", "180°", "270°")
+ROTATION_DEGREES = {"0°": 0, "90°": 90, "180°": 180, "270°": 270}
 probe_details: deque[str] = deque(maxlen=10)
 
 
@@ -88,6 +90,9 @@ class PhotoJob:
     after_sequence: int
     next_shot: float
     stabilize: bool = True
+    rotation: int = 0
+    flip_h: bool = False
+    flip_v: bool = False
     saved: int = 0
     writing: Future | None = None
     stopping: bool = False
@@ -349,13 +354,38 @@ class VideoStream:
         return self.error or (" ".join(lines[-2:]) if unexpected_end else "")
 
 
-def save_image(frame: Frame, path: Path, format_key: str = "jpg95") -> None:
+def transform_pil_image(image, rotation: int = 0, flip_h: bool = False, flip_v: bool = False):
+    """Apply clockwise rotation (0/90/180/270) then horizontal/vertical flip."""
+    from PIL import Image
+
+    if rotation == 90:
+        image = image.transpose(Image.Transpose.ROTATE_270)
+    elif rotation == 180:
+        image = image.transpose(Image.Transpose.ROTATE_180)
+    elif rotation == 270:
+        image = image.transpose(Image.Transpose.ROTATE_90)
+    if flip_h:
+        image = image.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+    if flip_v:
+        image = image.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+    return image
+
+
+def save_image(
+    frame: Frame,
+    path: Path,
+    format_key: str = "jpg95",
+    rotation: int = 0,
+    flip_h: bool = False,
+    flip_v: bool = False,
+) -> None:
     from PIL import Image, ImageCms
 
     _label, _ext, pil_format, quality = VALID_IMAGE_FORMATS.get(
         format_key, VALID_IMAGE_FORMATS["jpg95"]
     )
     image = Image.frombytes("RGB", frame.size, frame.rgb)
+    image = transform_pil_image(image, rotation=rotation, flip_h=flip_h, flip_v=flip_v)
     profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
     temporary_path: Path | None = None
     try:
@@ -471,6 +501,10 @@ class CameraWindow:
         self.format_var = tk.StringVar(value=self._format_label(self.saved_config.get("format_key", "jpg95")))
         self.overlay_var = tk.StringVar(value=str(self.saved_config.get("overlay", "中心十字")))
         self.zoom_var = tk.StringVar(value="1× 全景")
+        saved_rot = str(self.saved_config.get("rotation", "0°"))
+        self.rotation_var = tk.StringVar(value=saved_rot if saved_rot in ROTATION_DEGREES else "0°")
+        self.flip_h_var = tk.BooleanVar(value=bool(self.saved_config.get("flip_h", False)))
+        self.flip_v_var = tk.BooleanVar(value=bool(self.saved_config.get("flip_v", False)))
         self.preset_var = tk.StringVar()
 
         body = ttk.Frame(root, padding=10)
@@ -565,6 +599,21 @@ class CameraWindow:
         )
         self.delay_menu.pack(side="left")
 
+        orient_row = ttk.Frame(ds_frame)
+        orient_row.pack(fill="x", pady=(0, 6))
+        ttk.Label(orient_row, text="旋转").pack(side="left", padx=(0, 4))
+        self.rotation_menu = ttk.Combobox(
+            orient_row, width=5, state="readonly", textvariable=self.rotation_var, values=ROTATION_MODES
+        )
+        self.rotation_menu.pack(side="left", padx=(0, 6))
+        self.rotation_menu.bind("<<ComboboxSelected>>", lambda _e: self.on_orientation_changed())
+        ttk.Checkbutton(
+            orient_row, text="水平翻转", variable=self.flip_h_var, command=self.on_orientation_changed
+        ).pack(side="left", padx=(0, 4))
+        ttk.Checkbutton(
+            orient_row, text="垂直翻转", variable=self.flip_v_var, command=self.on_orientation_changed
+        ).pack(side="left")
+
         self.stabilize_check = ttk.Checkbutton(
             ds_frame, text="软件防抖优选（自动挑最清晰帧）", variable=self.stabilize_var
         )
@@ -625,6 +674,8 @@ class CameraWindow:
         root.bind("<Control-Z>", self._on_undo_key)
         root.bind("<KeyPress-z>", self._on_zoom_key)
         root.bind("<KeyPress-Z>", self._on_zoom_key)
+        root.bind("<KeyPress-r>", self._on_rotate_key)
+        root.bind("<KeyPress-R>", self._on_rotate_key)
         root.bind("<Escape>", self._blur_inputs)
         root.bind("<Button-1>", self._on_click_anywhere, add="+")
         for field_widget in (self.label_entry, self.count, self.interval):
@@ -695,6 +746,22 @@ class CameraWindow:
 
     def on_zoom_changed(self) -> None:
         self.redraw_guides(force=True)
+        frame = self.ready_frame()
+        if frame is not None:
+            self.draw_preview(frame)
+
+    def _rotation_degrees(self) -> int:
+        return ROTATION_DEGREES.get(self.rotation_var.get(), 0)
+
+    def _on_rotate_key(self, event) -> None:
+        if self._is_typing() or (event.state & 0x4):
+            return
+        idx = ROTATION_MODES.index(self.rotation_var.get()) if self.rotation_var.get() in ROTATION_MODES else 0
+        self.rotation_var.set(ROTATION_MODES[(idx + 1) % len(ROTATION_MODES)])
+        self.on_orientation_changed()
+
+    def on_orientation_changed(self) -> None:
+        self.save_current_config()
         frame = self.ready_frame()
         if frame is not None:
             self.draw_preview(frame)
@@ -962,6 +1029,12 @@ class CameraWindow:
         from PIL import Image, ImageTk
 
         image = Image.frombytes("RGB", frame.size, frame.rgb)
+        image = transform_pil_image(
+            image,
+            rotation=self._rotation_degrees(),
+            flip_h=self.flip_h_var.get(),
+            flip_v=self.flip_v_var.get(),
+        )
         width, height = max(1, self.preview.winfo_width()), max(1, self.preview.winfo_height())
         zoom = self._zoom_factor()
         if zoom > 1:
@@ -1105,6 +1178,9 @@ class CameraWindow:
             after_sequence=frame.sequence,
             next_shot=monotonic() + delay,
             stabilize=self.stabilize_var.get(),
+            rotation=self._rotation_degrees(),
+            flip_h=self.flip_h_var.get(),
+            flip_v=self.flip_v_var.get(),
         )
         self.photo_status.set(f"延迟 {delay:g} 秒后拍摄…" if delay > 0 else "正在采集清晰帧…")
         self.update_controls()
@@ -1154,6 +1230,8 @@ class CameraWindow:
                 )
                 try:
                     w, h = self.selected_size()
+                    if job.rotation in (90, 270):
+                        w, h = h, w
                     append_metadata_csv(
                         job.root,
                         saved_path,
@@ -1229,7 +1307,9 @@ class CameraWindow:
         job.pending_path = path
         job.pending_sharpness = chosen_sharpness
         job.pending_motion = chosen_motion
-        job.writing = self.worker.submit(save_image, chosen, path, job.format_key)
+        job.writing = self.worker.submit(
+            save_image, chosen, path, job.format_key, job.rotation, job.flip_h, job.flip_v
+        )
         job.after_sequence = frame.sequence
         job.next_shot = now + job.interval
 
@@ -1255,6 +1335,9 @@ class CameraWindow:
             "stabilize": self.stabilize_var.get(),
             "delay": self.delay_var.get(),
             "overlay": self.overlay_var.get(),
+            "rotation": self.rotation_var.get(),
+            "flip_h": self.flip_h_var.get(),
+            "flip_v": self.flip_v_var.get(),
             "label": self.label_var.get(),
             "single_folder": str(self.single_folder) if self.single_folder else "",
         }
@@ -1279,6 +1362,12 @@ class CameraWindow:
         if "overlay" in preset and preset["overlay"] in OVERLAY_MODES:
             self.overlay_var.set(preset["overlay"])
             self.redraw_guides()
+        if "rotation" in preset and preset["rotation"] in ROTATION_DEGREES:
+            self.rotation_var.set(preset["rotation"])
+        if "flip_h" in preset:
+            self.flip_h_var.set(bool(preset["flip_h"]))
+        if "flip_v" in preset:
+            self.flip_v_var.set(bool(preset["flip_v"]))
         if "label" in preset:
             self.label_var.set(str(preset["label"]))
         folder = preset.get("single_folder", "")
@@ -1311,6 +1400,9 @@ class CameraWindow:
                     "stabilize": self.stabilize_var.get(),
                     "delay": self.delay_var.get(),
                     "overlay": self.overlay_var.get(),
+                    "rotation": self.rotation_var.get(),
+                    "flip_h": self.flip_h_var.get(),
+                    "flip_v": self.flip_v_var.get(),
                     "count": self.count.get(),
                     "interval": self.interval.get(),
                 }

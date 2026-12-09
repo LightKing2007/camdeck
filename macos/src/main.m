@@ -726,20 +726,41 @@ static NSString *format_key(ImageFormat fmt) {
 }
 
 static NSString *save_photo(CMSampleBufferRef sample, CIContext *context, CMVideoDimensions capture,
-                            NSURL *file, ImageFormat format) {
+                            NSURL *file, ImageFormat format, int rotation, BOOL flipH, BOOL flipV,
+                            CMVideoDimensions *outDimensions) {
     CVImageBufferRef pixels = CMSampleBufferGetImageBuffer(sample);
     if (!pixels || !same_dimensions(capture, (CMVideoDimensions){(int)CVPixelBufferGetWidth(pixels),
                                                                  (int)CVPixelBufferGetHeight(pixels)})) {
         return @"采集帧的像素尺寸发生变化。";
     }
     CIImage *image = [CIImage imageWithCVPixelBuffer:pixels];
+    if (rotation == 90) {
+        image = [image imageByApplyingOrientation:kCGImagePropertyOrientationRight];
+    } else if (rotation == 180) {
+        image = [image imageByApplyingOrientation:kCGImagePropertyOrientationDown];
+    } else if (rotation == 270) {
+        image = [image imageByApplyingOrientation:kCGImagePropertyOrientationLeft];
+    }
+    if (flipH) {
+        image = [image imageByApplyingOrientation:kCGImagePropertyOrientationUpMirrored];
+    }
+    if (flipV) {
+        image = [image imageByApplyingOrientation:kCGImagePropertyOrientationDownMirrored];
+    }
+
+    CMVideoDimensions expected =
+        (rotation == 90 || rotation == 270)
+            ? (CMVideoDimensions){capture.height, capture.width}
+            : capture;
+    if (outDimensions) *outDimensions = expected;
+
     CGColorSpaceRef sRGB = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGImageRef cgImage =
         [context createCGImage:image fromRect:image.extent format:kCIFormatRGBA8 colorSpace:sRGB];
     CGColorSpaceRelease(sRGB);
     if (!cgImage) return @"无法转换视频帧。";
-    if (!same_dimensions(capture, (CMVideoDimensions){(int)CGImageGetWidth(cgImage),
-                                                      (int)CGImageGetHeight(cgImage)})) {
+    if (!same_dimensions(expected, (CMVideoDimensions){(int)CGImageGetWidth(cgImage),
+                                                       (int)CGImageGetHeight(cgImage)})) {
         CGImageRelease(cgImage);
         return @"转换后的照片尺寸与采集分辨率不一致。";
     }
@@ -867,6 +888,8 @@ static void append_metadata_csv(NSURL *root, NSURL *file, NSString *label, CMVid
 @property NSUInteger total, saved;
 @property NSTimeInterval interval, nextShot;
 @property BOOL stabilize, writing, cancelling, finished;
+@property int rotation;
+@property BOOL flipH, flipV;
 @property ImageFormat imageFormat;
 @property NSURL *rootDirectory;
 @property NSURL *directory;
@@ -969,10 +992,13 @@ static void append_metadata_csv(NSURL *root, NSURL *file, NSString *label, CMVid
     NSURL *file = self.singleFile ?: [self.directory URLByAppendingPathComponent:name isDirectory:NO];
     dispatch_async(self.writer, ^{
         @autoreleasepool {
-            NSString *error = save_photo(chosen, self.context, self.captureSize, file, self.imageFormat);
+            CMVideoDimensions savedDim = self.captureSize;
+            NSString *error = save_photo(chosen, self.context, self.captureSize, file,
+                                         self.imageFormat, self.rotation, self.flipH, self.flipV,
+                                         &savedDim);
             CFRelease(chosen);
             if (!error) {
-                append_metadata_csv(self.rootDirectory, file, self.label, self.captureSize,
+                append_metadata_csv(self.rootDirectory, file, self.label, savedDim,
                                     self.imageFormat, chosenSharpness, chosenMotion, self.cameraName,
                                     self.hwSnapshot);
             }
@@ -1226,6 +1252,9 @@ typedef enum { OverlayNone = 0, OverlayCrosshair = 1, OverlayGrid = 2, OverlaySq
 @interface PreviewHostView : NSView
 @property(weak) CALayer *videoLayer;
 @property CGFloat zoomFactor;
+@property int rotationDegrees;
+@property BOOL flipH;
+@property BOOL flipV;
 - (void)applyVideoTransform;
 @end
 
@@ -1234,12 +1263,19 @@ typedef enum { OverlayNone = 0, OverlayCrosshair = 1, OverlayGrid = 2, OverlaySq
     CALayer *layer = self.videoLayer;
     if (!layer) return;
     CGFloat z = self.zoomFactor > 1.0 ? self.zoomFactor : 1.0;
+    BOOL swapAxes = (self.rotationDegrees == 90 || self.rotationDegrees == 270);
+    CGRect bounds = self.bounds;
+    CGRect layerBounds = swapAxes ? CGRectMake(0, 0, bounds.size.height, bounds.size.width) : bounds;
+    CGFloat sx = z * (self.flipH ? -1.0 : 1.0);
+    CGFloat sy = z * (self.flipV ? -1.0 : 1.0);
+    CATransform3D rot = CATransform3DMakeRotation(-(CGFloat)self.rotationDegrees * M_PI / 180.0, 0, 0, 1);
+    CATransform3D scale = CATransform3DMakeScale(sx, sy, 1.0);
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     layer.anchorPoint = CGPointMake(0.5, 0.5);
-    layer.bounds = self.bounds;
-    layer.position = CGPointMake(NSMidX(self.bounds), NSMidY(self.bounds));
-    layer.transform = CATransform3DMakeScale(z, z, 1.0);
+    layer.bounds = layerBounds;
+    layer.position = CGPointMake(NSMidX(bounds), NSMidY(bounds));
+    layer.transform = CATransform3DConcat(rot, scale);
     layer.magnificationFilter = (z >= 4.0) ? kCAFilterNearest : kCAFilterLinear;
     [CATransaction commit];
 }
@@ -1435,11 +1471,11 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
 @property PreviewHostView *preview;
 @property OverlayView *overlayView;
 @property NSTextField *status, *focusStatus, *parameterStatus, *photoStatus, *labelCountStatus;
-@property NSPopUpButton *cameraMenu, *sizeMenu, *fpsMenu, *overlayMenu, *zoomMenu, *formatMenu, *delayMenu;
+@property NSPopUpButton *cameraMenu, *sizeMenu, *fpsMenu, *overlayMenu, *zoomMenu, *rotationMenu, *formatMenu, *delayMenu;
 @property NSPopUpButton *presetMenu;
 @property NSButton *reloadButton, *resetPeakButton;
 @property NSButton *photoButton, *singlePhotoButton, *undoPhotoButton, *singleFolderButton, *openPhotosButton;
-@property NSButton *stabilizeCheck, *autoTriggerCheck;
+@property NSButton *stabilizeCheck, *autoTriggerCheck, *flipHCheck, *flipVCheck;
 @property NSButton *refreshButton, *lockManualButton, *resetDefaultButton;
 @property NSTextField *labelField, *photoCount, *photoInterval;
 @property NSStackView *controlsStack;
@@ -1643,6 +1679,28 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
     ]];
     fmtDelayRow.spacing = 6;
 
+    self.rotationMenu = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    [self.rotationMenu addItemsWithTitles:@[ @"0°", @"90°", @"180°", @"270°" ]];
+    NSInteger savedRot = [defaults integerForKey:@"rotationIndex"];
+    if (savedRot >= 0 && savedRot < 4) [self.rotationMenu selectItemAtIndex:savedRot];
+    self.rotationMenu.target = self;
+    self.rotationMenu.action = @selector(orientationChanged:);
+
+    self.flipHCheck = [NSButton checkboxWithTitle:@"水平翻转"
+                                           target:self
+                                           action:@selector(orientationChanged:)];
+    self.flipHCheck.state = [defaults boolForKey:@"flipH"] ? NSControlStateValueOn : NSControlStateValueOff;
+
+    self.flipVCheck = [NSButton checkboxWithTitle:@"垂直翻转"
+                                           target:self
+                                           action:@selector(orientationChanged:)];
+    self.flipVCheck.state = [defaults boolForKey:@"flipV"] ? NSControlStateValueOn : NSControlStateValueOff;
+
+    NSStackView *orientRow = [NSStackView stackViewWithViews:@[
+        [NSTextField labelWithString:@"旋转"], self.rotationMenu, self.flipHCheck, self.flipVCheck
+    ]];
+    orientRow.spacing = 6;
+
     self.stabilizeCheck = [NSButton checkboxWithTitle:@"软件防抖优选（自动挑最清晰帧）"
                                                target:self
                                                action:@selector(savePreferences:)];
@@ -1736,7 +1794,7 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
 
     NSStackView *sidebar = [NSStackView stackViewWithViews:@[
         section_header(@"图像采集与归档"),
-        dirRow, labelRow, self.labelCountStatus, fmtDelayRow,
+        dirRow, labelRow, self.labelCountStatus, fmtDelayRow, orientRow,
         self.stabilizeCheck, self.autoTriggerCheck, captureRow, batchRow, self.photoStatus,
         section_header(@"UVC 硬件参数与预设"),
         hwBtns, presetRow, savePresetBtn, controlsScroll, self.parameterStatus
@@ -1818,6 +1876,12 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
             [w cycleZoom:nil];
             return nil;
         }
+        if (!(event.modifierFlags &
+              (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption)) &&
+            [event.charactersIgnoringModifiers.lowercaseString isEqualToString:@"r"]) {
+            [w cycleRotation:nil];
+            return nil;
+        }
         return event;
     }];
 
@@ -1839,6 +1903,7 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
 
     [self reloadPresetsMenu];
     [self updateLabelCount];
+    [self orientationChanged:nil];
     [self updatePhotoActions];
     [self.window makeKeyAndOrderFront:nil];
     [self.window makeFirstResponder:nil];
@@ -1874,6 +1939,9 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
     [defaults setInteger:self.formatMenu.indexOfSelectedItem forKey:@"imageFormat"];
     [defaults setInteger:self.delayMenu.indexOfSelectedItem forKey:@"shutterDelay"];
     [defaults setInteger:self.overlayMenu.indexOfSelectedItem forKey:@"overlayMode"];
+    [defaults setInteger:self.rotationMenu.indexOfSelectedItem forKey:@"rotationIndex"];
+    [defaults setBool:(self.flipHCheck.state == NSControlStateValueOn) forKey:@"flipH"];
+    [defaults setBool:(self.flipVCheck.state == NSControlStateValueOn) forKey:@"flipV"];
     [defaults setBool:(self.stabilizeCheck.state == NSControlStateValueOn) forKey:@"stabilize"];
     [defaults setObject:self.photoCount.stringValue forKey:@"photoCount"];
     [defaults setObject:self.photoInterval.stringValue forKey:@"photoInterval"];
@@ -1923,6 +1991,25 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
     NSInteger next = (self.zoomMenu.indexOfSelectedItem + 1) % 4;
     [self.zoomMenu selectItemAtIndex:next];
     [self zoomChanged:nil];
+}
+
+- (int)selectedRotationDegrees {
+    NSInteger idx = self.rotationMenu.indexOfSelectedItem;
+    return (idx >= 0 && idx < 4) ? (int)(idx * 90) : 0;
+}
+
+- (void)orientationChanged:(id)sender {
+    self.preview.rotationDegrees = [self selectedRotationDegrees];
+    self.preview.flipH = (self.flipHCheck.state == NSControlStateValueOn);
+    self.preview.flipV = (self.flipVCheck.state == NSControlStateValueOn);
+    [self.preview applyVideoTransform];
+    if (sender) [self savePreferences:nil];
+}
+
+- (void)cycleRotation:(id)sender {
+    NSInteger next = (self.rotationMenu.indexOfSelectedItem + 1) % 4;
+    [self.rotationMenu selectItemAtIndex:next];
+    [self orientationChanged:self.rotationMenu];
 }
 
 - (void)resetPeak:(id)sender {
@@ -2108,6 +2195,9 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
     CMVideoDimensions capture = photo_dimensions(self.sizeMenu.titleOfSelectedItem);
     ImageFormat fmt = (ImageFormat)self.formatMenu.indexOfSelectedItem;
     BOOL stabilize = (self.stabilizeCheck.state == NSControlStateValueOn);
+    int rotation = [self selectedRotationDegrees];
+    BOOL flipH = (self.flipHCheck.state == NSControlStateValueOn);
+    BOOL flipV = (self.flipVCheck.state == NSControlStateValueOn);
     NSString *label = self.labelField.stringValue ?: @"";
     AVCaptureDevice *device = self.cameraMenu.selectedItem.representedObject;
     NSString *camName = device.localizedName ?: @"";
@@ -2150,6 +2240,9 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
         batch.hwSnapshot = hwSnap;
         batch.imageFormat = fmt;
         batch.stabilize = stabilize;
+        batch.rotation = rotation;
+        batch.flipH = flipH;
+        batch.flipV = flipV;
         batch.captureSize = capture;
         batch.total = count;
         batch.interval = interval;
@@ -2521,6 +2614,9 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
         @"format" : @(self.formatMenu.indexOfSelectedItem),
         @"delay" : @(self.delayMenu.indexOfSelectedItem),
         @"overlay" : @(self.overlayMenu.indexOfSelectedItem),
+        @"rotation" : @(self.rotationMenu.indexOfSelectedItem),
+        @"flipH" : @(self.flipHCheck.state == NSControlStateValueOn),
+        @"flipV" : @(self.flipVCheck.state == NSControlStateValueOn),
         @"stabilize" : @(self.stabilizeCheck.state == NSControlStateValueOn),
         @"label" : self.labelField.stringValue ?: @"",
         @"directory" : self.singlePhotoDirectory.path ?: @"",
@@ -2543,6 +2639,16 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
         [self.overlayMenu selectItemAtIndex:[preset[@"overlay"] integerValue]];
         [self overlayChanged:nil];
     }
+    if (preset[@"rotation"]) {
+        [self.rotationMenu selectItemAtIndex:[preset[@"rotation"] integerValue]];
+    }
+    if (preset[@"flipH"]) {
+        self.flipHCheck.state = [preset[@"flipH"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    if (preset[@"flipV"]) {
+        self.flipVCheck.state = [preset[@"flipV"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    [self orientationChanged:nil];
     if (preset[@"stabilize"]) {
         self.stabilizeCheck.state = [preset[@"stabilize"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
     }
