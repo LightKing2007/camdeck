@@ -619,16 +619,23 @@ class CameraWindow:
             anchor="nw", fill="x"
         )
 
-        # Keyboard shortcuts
+        # Keyboard shortcuts & click-outside blur so shortcuts stay responsive
         root.bind("<space>", self._on_space_key)
         root.bind("<Control-z>", self._on_undo_key)
         root.bind("<Control-Z>", self._on_undo_key)
         root.bind("<KeyPress-z>", self._on_zoom_key)
         root.bind("<KeyPress-Z>", self._on_zoom_key)
+        root.bind("<Escape>", self._blur_inputs)
+        root.bind("<Button-1>", self._on_click_anywhere, add="+")
+        for field_widget in (self.label_entry, self.count, self.interval):
+            field_widget.bind("<Return>", self._blur_inputs)
+            field_widget.bind("<KP_Enter>", self._blur_inputs)
+            field_widget.bind("<Escape>", self._blur_inputs)
 
         self.reload_presets_menu()
         self.update_label_count()
         self.refresh()
+        root.focus_set()
         root.after(40, self.tick)
         root.after(2500, lambda: self.check_updates(silent=True))
 
@@ -659,6 +666,14 @@ class CameraWindow:
     def _is_typing(self) -> bool:
         focus = self.root.focus_get()
         return focus is not None and focus.winfo_class() in {"TEntry", "Entry", "Text"}
+
+    def _blur_inputs(self, _event=None) -> None:
+        self.root.focus_set()
+
+    def _on_click_anywhere(self, event) -> None:
+        widget = getattr(event, "widget", None)
+        if widget is not None and widget.winfo_class() not in {"TEntry", "Entry", "Text"}:
+            self.root.focus_set()
 
     def _on_space_key(self, _event) -> None:
         if not self._is_typing():

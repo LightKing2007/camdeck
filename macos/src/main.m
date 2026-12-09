@@ -1459,6 +1459,7 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
 @property double peakSharpness;
 @property AutoTrigger *autoTrigger;
 @property id keyMonitor;
+@property id mouseMonitor;
 @property NSTimer *sliderDebounceTimer;
 @property ControlRow *pendingSliderRow;
 @property int64_t pendingSliderValue;
@@ -1780,14 +1781,28 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
         [mainSplit.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-12],
     ]];
 
-    // Keyboard shortcuts (Space to capture, Cmd+Z to undo last shot when not editing text)
+    // Keyboard shortcuts (Esc/Return blurs text fields; Space/Z/Cmd+Z work when not editing)
     __weak CameraWindow *weakSelf = self;
     self.keyMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
                                                             handler:^NSEvent *(NSEvent *event) {
         CameraWindow *w = weakSelf;
         if (!w) return event;
         BOOL editingText = [w.window.firstResponder isKindOfClass:[NSTextView class]];
-        if (editingText) return event;
+        if (editingText) {
+            if (event.keyCode == 53) {  // Escape: blur input immediately
+                [w.window makeFirstResponder:nil];
+                return nil;
+            }
+            if (event.keyCode == 36 || event.keyCode == 76) {  // Return / Enter
+                id delegate = [(NSTextView *)w.window.firstResponder delegate];
+                if (delegate == w.labelField || delegate == w.photoCount || delegate == w.photoInterval) {
+                    [w.window makeFirstResponder:nil];
+                    [w savePreferences:nil];
+                    return nil;
+                }
+            }
+            return event;
+        }
         if (event.keyCode == 49 && !(event.modifierFlags & NSEventModifierFlagCommand)) {
             [w takeSinglePhoto:nil];
             return nil;
@@ -1806,10 +1821,27 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
         return event;
     }];
 
+    // Clicking anywhere outside an editable text field blurs the active input
+    self.mouseMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown
+                                                              handler:^NSEvent *(NSEvent *event) {
+        CameraWindow *w = weakSelf;
+        if (!w || event.window != w.window) return event;
+        if ([w.window.firstResponder isKindOfClass:[NSTextView class]]) {
+            NSView *hit = [w.window.contentView hitTest:event.locationInWindow];
+            BOOL hitEditable = [hit isKindOfClass:[NSTextView class]] ||
+                               ([hit isKindOfClass:[NSTextField class]] && [(NSTextField *)hit isEditable]);
+            if (!hitEditable) {
+                [w.window makeFirstResponder:nil];
+            }
+        }
+        return event;
+    }];
+
     [self reloadPresetsMenu];
     [self updateLabelCount];
     [self updatePhotoActions];
     [self.window makeKeyAndOrderFront:nil];
+    [self.window makeFirstResponder:nil];
     [NSApp activateIgnoringOtherApps:YES];
     [self reloadCameras:nil];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
@@ -1825,6 +1857,7 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
 - (void)applicationWillTerminate:(NSNotification *)notification {
     [self savePreferences:nil];
     if (self.keyMonitor) [NSEvent removeMonitor:self.keyMonitor];
+    if (self.mouseMonitor) [NSEvent removeMonitor:self.mouseMonitor];
     [self.sliderDebounceTimer invalidate];
     dispatch_sync(self.cameraQueue, ^{
         [self.session stop];
@@ -2379,6 +2412,7 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
     clamped = c.minimum + ((clamped - c.minimum) / c.step) * c.step;
     row.slider.doubleValue = clamped;
     sender.stringValue = control_value(c, clamped);
+    [self.window makeFirstResponder:nil];
     [self performHardwareUpdate:c value:clamped reloadAll:NO];
 }
 

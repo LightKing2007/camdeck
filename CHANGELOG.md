@@ -2,6 +2,11 @@
 
 All notable changes to **CamDeck** will be documented in this file.
 
+## [1.4.2] - 2026-12-09
+
+### Fixed
+- Automatically blur text inputs when clicking outside, pressing `Enter`/`Esc`, or launching the app on both macOS and Windows so keyboard shortcuts (`Space`, `Z`, `⌘Z`/`Ctrl+Z`) always remain responsive.
+
 ## [1.4.1] - 2026-12-09
 
 ### Added
