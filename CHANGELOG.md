@@ -2,6 +2,11 @@
 
 All notable changes to **CamDeck** will be documented in this file.
 
+## [1.7.0] - 2026-12-09
+
+### Added
+- **Full macOS ↔ Windows Feature Parity (Native Windows DirectShow Hardware Controls)**: Added zero-dependency `ctypes` DirectShow COM hardware control (`IAMVideoProcAmp` & `IAMCameraControl`) in `src/camdeck/windows_uvc.py`. Windows now has the exact same scrollable hardware parameter sidebar, live 120ms debounced sliders, one-click Manual Mode Lock, hardware factory default reset, full `uvc` preset save/load/export/import, `metadata.csv` hardware parameter logging, and `camdeck --list` hardware control output as macOS.
+
 ## [1.6.0] - 2026-12-09
 
 ### Added

@@ -37,6 +37,15 @@ from camdeck.updater import (
     download_and_verify,
     launch_windows_installer,
 )
+from camdeck.windows_uvc import (
+    HardwareControl,
+    apply_control_map,
+    format_control_value,
+    read_controls,
+    reset_controls_to_default,
+    snap_to_step,
+    write_control,
+)
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 DIRECTSHOW = ("-f", "dshow")
@@ -483,6 +492,10 @@ class CameraWindow:
 
         self.devices: list[Camera] = []
         self.formats: list[Format] = []
+        self.hw_controls: list[HardwareControl] = []
+        self.hw_rows: list[dict] = []
+        self.hw_debounce_after: str | None = None
+        self.hw_pending_write: tuple[HardwareControl, int] | None = None
         self.job: PhotoJob | None = None
         self.history: list[SavedPhotoRecord] = []
 
@@ -493,6 +506,7 @@ class CameraWindow:
         self.status = tk.StringVar()
         self.focus_status = tk.StringVar(value="清晰度 --（峰值 --）· 抖动 --")
         self.photo_status = tk.StringVar()
+        self.parameter_status = tk.StringVar()
         self.label_var = tk.StringVar(value=str(self.saved_config.get("label", "")))
         self.label_count_var = tk.StringVar(value="未选择保存目录")
         self.stabilize_var = tk.BooleanVar(value=bool(self.saved_config.get("stabilize", True)))
@@ -555,8 +569,8 @@ class CameraWindow:
         ttk.Label(status_bar, textvariable=self.status, font="TkFixedFont").pack(side="left")
         ttk.Label(status_bar, textvariable=self.focus_status, font="TkFixedFont", foreground="#0b6bcb").pack(side="right")
 
-        # Right sidebar
-        sidebar = ttk.Frame(main, width=300)
+        # Right sidebar (340px width matching macOS layout)
+        sidebar = ttk.Frame(main, width=340)
         sidebar.pack(side="right", fill="y")
         sidebar.pack_propagate(False)
 
@@ -644,32 +658,64 @@ class CameraWindow:
         self.batch_button = ttk.Button(batch_frame, text="批量拍照…", command=self.take_batch)
         self.batch_button.pack(fill="x")
 
-        # Hardware & Presets section
-        hw_frame = ttk.LabelFrame(sidebar, text="摄像头参数与预设", padding=8)
-        hw_frame.pack(fill="x", pady=(0, 8))
-        self.settings_button = ttk.Button(hw_frame, text="打开驱动硬件属性窗口…", command=self.show_settings)
-        self.settings_button.pack(fill="x", pady=(0, 6))
+        # Hardware & Presets section (full parity with macOS)
+        hw_frame = ttk.LabelFrame(sidebar, text="硬件参数与预设", padding=8)
+        hw_frame.pack(fill="both", expand=True, pady=(0, 4))
+
+        hw_btns = ttk.Frame(hw_frame)
+        hw_btns.pack(fill="x", pady=(0, 6))
+        self.lock_manual_button = ttk.Button(hw_btns, text="锁定手动", command=self.lock_manual_mode)
+        self.lock_manual_button.pack(side="left", expand=True, fill="x", padx=(0, 2))
+        self.reset_default_button = ttk.Button(hw_btns, text="恢复默认", command=self.reset_hw_defaults)
+        self.reset_default_button.pack(side="left", expand=True, fill="x", padx=2)
+        self.hw_refresh_button = ttk.Button(hw_btns, text="读取", command=self.refresh_hw_controls)
+        self.hw_refresh_button.pack(side="left", expand=True, fill="x", padx=2)
+        self.settings_button = ttk.Button(hw_btns, text="驱动…", command=self.show_settings)
+        self.settings_button.pack(side="left", expand=True, fill="x", padx=(2, 0))
 
         preset_row = ttk.Frame(hw_frame)
-        preset_row.pack(fill="x", pady=(0, 6))
+        preset_row.pack(fill="x", pady=(0, 4))
         self.preset_menu = ttk.Combobox(preset_row, state="readonly", textvariable=self.preset_var)
-        self.preset_menu.pack(side="left", fill="x", expand=True)
-
-        preset_btns = ttk.Frame(hw_frame)
-        preset_btns.pack(fill="x", pady=(0, 4))
-        ttk.Button(preset_btns, text="保存预设…", command=self.save_preset).pack(side="left", expand=True, fill="x", padx=(0, 3))
-        ttk.Button(preset_btns, text="加载", command=self.apply_preset).pack(side="left", expand=True, fill="x", padx=3)
-        ttk.Button(preset_btns, text="删除", command=self.delete_preset).pack(side="left", expand=True, fill="x", padx=(3, 0))
+        self.preset_menu.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        ttk.Button(preset_row, text="加载", width=5, command=self.apply_preset).pack(side="left", padx=2)
+        ttk.Button(preset_row, text="删除", width=5, command=self.delete_preset).pack(side="left", padx=(2, 0))
 
         preset_io = ttk.Frame(hw_frame)
-        preset_io.pack(fill="x")
-        ttk.Button(preset_io, text="导出预设…", command=self.export_presets).pack(side="left", expand=True, fill="x", padx=(0, 3))
-        ttk.Button(preset_io, text="导入预设…", command=self.import_presets).pack(side="left", expand=True, fill="x", padx=(3, 0))
+        preset_io.pack(fill="x", pady=(0, 6))
+        ttk.Button(preset_io, text="保存预设…", command=self.save_preset).pack(side="left", expand=True, fill="x", padx=(0, 3))
+        ttk.Button(preset_io, text="导出…", command=self.export_presets).pack(side="left", expand=True, fill="x", padx=3)
+        ttk.Button(preset_io, text="导入…", command=self.import_presets).pack(side="left", expand=True, fill="x", padx=(3, 0))
 
-        status_box = ttk.Frame(sidebar, height=44)
-        status_box.pack(fill="x", pady=(4, 0))
+        # Scrollable DirectShow hardware controls area
+        scroll_wrap = ttk.Frame(hw_frame)
+        scroll_wrap.pack(fill="both", expand=True, pady=(0, 4))
+        self.hw_canvas = tk.Canvas(scroll_wrap, highlightthickness=1, highlightbackground="#cccccc")
+        self.hw_scrollbar = ttk.Scrollbar(scroll_wrap, orient="vertical", command=self.hw_canvas.yview)
+        self.hw_inner = ttk.Frame(self.hw_canvas, padding=4)
+        self.hw_inner.bind(
+            "<Configure>",
+            lambda _e: self.hw_canvas.configure(scrollregion=self.hw_canvas.bbox("all")),
+        )
+        self.hw_canvas_window = self.hw_canvas.create_window((0, 0), window=self.hw_inner, anchor="nw")
+        self.hw_canvas.bind(
+            "<Configure>",
+            lambda e: self.hw_canvas.itemconfigure(self.hw_canvas_window, width=e.width),
+        )
+        self.hw_canvas.configure(yscrollcommand=self.hw_scrollbar.set)
+        self.hw_canvas.pack(side="left", fill="both", expand=True)
+        self.hw_scrollbar.pack(side="right", fill="y")
+
+        param_box = ttk.Frame(hw_frame, height=18)
+        param_box.pack(fill="x")
+        param_box.pack_propagate(False)
+        ttk.Label(param_box, textvariable=self.parameter_status, font="TkFixedFont", foreground="#555555").pack(
+            anchor="w", fill="x"
+        )
+
+        status_box = ttk.Frame(sidebar, height=34)
+        status_box.pack(fill="x", pady=(2, 0))
         status_box.pack_propagate(False)
-        ttk.Label(status_box, textvariable=self.photo_status, wraplength=280, foreground="#222222").pack(
+        ttk.Label(status_box, textvariable=self.photo_status, wraplength=320, foreground="#222222").pack(
             anchor="nw", fill="x"
         )
 
@@ -829,6 +875,10 @@ class CameraWindow:
         self.single_button.configure(state="normal" if ready else "disabled")
         self.undo_button.configure(state="normal" if idle and bool(self.history) else "disabled")
         self.settings_button.configure(state="normal" if idle and self.rate_menu.get() else "disabled")
+        has_hw = idle and bool(self.hw_controls)
+        self.lock_manual_button.configure(state="normal" if has_hw else "disabled")
+        self.reset_default_button.configure(state="normal" if has_hw else "disabled")
+        self.hw_refresh_button.configure(state="normal" if idle and bool(self.devices) else "disabled")
         self.open_folder_button.configure(state="normal" if self.last_folder else "disabled")
         batch = self.job is not None and self.job.single_path is None
         can_stop = batch and not self.job.stopping
@@ -984,6 +1034,7 @@ class CameraWindow:
             self.stream = VideoStream(video_command(camera, fmt, fps, settings), size)
         except (OSError, RuntimeError) as error:
             self.status.set(f"摄像头启动失败：{error}")
+        self.refresh_hw_controls()
         self.update_controls()
 
     def redraw_guides(self, force: bool = True) -> None:
@@ -1237,6 +1288,7 @@ class CameraWindow:
                     w, h = self.selected_size()
                     if job.rotation in (90, 270):
                         w, h = h, w
+                    hw_snap = {c.key: format_control_value(c, c.current) for c in self.hw_controls}
                     append_metadata_csv(
                         job.root,
                         saved_path,
@@ -1247,6 +1299,9 @@ class CameraWindow:
                         sharpness=job.pending_sharpness,
                         motion=job.pending_motion,
                         camera=job.camera_name,
+                        exposure_ms=hw_snap.get("exposure_ev", ""),
+                        gain=hw_snap.get("gain", ""),
+                        color_temp_k=hw_snap.get("color_temp_k", ""),
                     )
                 except OSError:
                     pass
@@ -1334,6 +1389,7 @@ class CameraWindow:
             return
         name = name.strip()
         payload = {
+            "uvc": {c.key: c.current for c in self.hw_controls},
             "size": self.size_menu.get(),
             "rate": self.rate_menu.get(),
             "format_key": self._current_format_key(),
@@ -1385,6 +1441,20 @@ class CameraWindow:
                 self.rate_menu.set(preset["rate"])
                 self.start_preview()
         self.update_label_count()
+        uvc = preset.get("uvc")
+        if isinstance(uvc, dict) and uvc and self.devices:
+            cam = self.devices[self.device_menu.current()]
+            int_map = {str(k): int(v) for k, v in uvc.items() if isinstance(v, (int, float))}
+            if int_map:
+                self.parameter_status.set(f"正在应用预设「{name}」硬件参数…")
+
+                def _apply_uvc() -> None:
+                    apply_control_map(cam.name, cam.identifier, int_map)
+                    updated = read_controls(cam.name, cam.identifier)
+                    self.root.after(0, lambda ctrls=updated: self._finish_hw_reload(ctrls, f"已加载预设「{name}」。"))
+
+                Thread(target=_apply_uvc, daemon=True).start()
+                return
         self.photo_status.set(f"已加载预设「{name}」。")
 
     def delete_preset(self) -> None:
@@ -1394,6 +1464,211 @@ class CameraWindow:
         self.store.delete_preset(name)
         self.reload_presets_menu()
         self.photo_status.set(f"已删除预设「{name}」。")
+
+    # =========================================================================
+    # DirectShow Hardware Controls (Sidebar Parity with macOS)
+    # =========================================================================
+
+    def _active_camera(self) -> Camera | None:
+        idx = self.device_menu.current()
+        return self.devices[idx] if 0 <= idx < len(self.devices) else None
+
+    def refresh_hw_controls(self) -> None:
+        cam = self._active_camera()
+        if cam is None:
+            self._set_hw_controls([])
+            return
+        self.parameter_status.set("正在读取设备硬件参数…")
+
+        def _worker() -> None:
+            ctrls = read_controls(cam.name, cam.identifier)
+            self.root.after(0, lambda c=ctrls: self._finish_hw_reload(c, "参数已刷新。" if c else "未检测到可调硬件参数。"))
+
+        Thread(target=_worker, daemon=True).start()
+
+    def _finish_hw_reload(self, controls: list[HardwareControl], message: str) -> None:
+        self._set_hw_controls(controls)
+        self.parameter_status.set(message)
+        self.update_controls()
+
+    def _set_hw_controls(self, controls: list[HardwareControl]) -> None:
+        import tkinter as tk
+        from tkinter import ttk
+
+        self.hw_controls = controls
+        if controls and len(controls) == len(self.hw_rows) and all(
+            c.key == r["control"].key for c, r in zip(controls, self.hw_rows, strict=True)
+        ):
+            for ctrl, row in zip(controls, self.hw_rows, strict=True):
+                row["control"] = ctrl
+                row["updating"] = True
+                try:
+                    if ctrl.choices:
+                        row["combo"].configure(state="readonly" if ctrl.writable else "disabled")
+                        row["combo_var"].set(format_control_value(ctrl, ctrl.current))
+                    else:
+                        row["scale"].configure(from_=ctrl.minimum, to=max(ctrl.minimum + 1, ctrl.maximum))
+                        row["scale"].set(ctrl.current)
+                        row["scale"].configure(state="normal" if ctrl.writable else "disabled")
+                        row["entry_var"].set(str(ctrl.current))
+                        row["entry"].configure(state="normal" if ctrl.writable else "disabled")
+                finally:
+                    row["updating"] = False
+            return
+
+        for child in list(self.hw_inner.winfo_children()):
+            child.destroy()
+        self.hw_rows.clear()
+
+        if not controls:
+            ttk.Label(
+                self.hw_inner, text="此设备未提供可读取的硬件参数（可点「驱动…」）。", foreground="#666666"
+            ).pack(anchor="w", pady=4)
+            return
+
+        for ctrl in controls:
+            row_frame = ttk.Frame(self.hw_inner)
+            row_frame.pack(fill="x", pady=2)
+            ttk.Label(row_frame, text=ctrl.label, width=11, anchor="w").pack(side="left", padx=(0, 4))
+            row_data: dict = {"control": ctrl, "updating": False}
+
+            if ctrl.choices:
+                combo_var = tk.StringVar(value=format_control_value(ctrl, ctrl.current))
+                labels = [ctrl.choices[k] for k in sorted(ctrl.choices)]
+                combo = ttk.Combobox(
+                    row_frame,
+                    textvariable=combo_var,
+                    values=labels,
+                    state="readonly" if ctrl.writable else "disabled",
+                    width=12,
+                )
+                combo.pack(side="left", fill="x", expand=True)
+                combo.bind("<<ComboboxSelected>>", lambda _e, r=row_data: self._on_hw_combo(r))
+                row_data["combo"] = combo
+                row_data["combo_var"] = combo_var
+            else:
+                entry_var = tk.StringVar(value=str(ctrl.current))
+                scale = ttk.Scale(
+                    row_frame,
+                    from_=ctrl.minimum,
+                    to=max(ctrl.minimum + 1, ctrl.maximum),
+                    orient="horizontal",
+                    command=lambda val, r=row_data: self._on_hw_slider(r, float(val)),
+                )
+                scale.set(ctrl.current)
+                scale.configure(state="normal" if ctrl.writable else "disabled")
+                scale.pack(side="left", fill="x", expand=True, padx=(0, 4))
+
+                entry = ttk.Entry(
+                    row_frame,
+                    textvariable=entry_var,
+                    width=6,
+                    state="normal" if ctrl.writable else "disabled",
+                )
+                entry.pack(side="right")
+                entry.bind("<Return>", lambda _e, r=row_data: self._on_hw_entry(r))
+                entry.bind("<KP_Enter>", lambda _e, r=row_data: self._on_hw_entry(r))
+                entry.bind("<Escape>", self._blur_inputs)
+                row_data["scale"] = scale
+                row_data["entry"] = entry
+                row_data["entry_var"] = entry_var
+
+            self.hw_rows.append(row_data)
+
+    def _on_hw_combo(self, row: dict) -> None:
+        if row["updating"]:
+            return
+        ctrl: HardwareControl = row["control"]
+        if not ctrl.choices:
+            return
+        chosen_label = row["combo_var"].get()
+        chosen_val = next((k for k, v in ctrl.choices.items() if v == chosen_label), None)
+        if chosen_val is not None:
+            self._write_hw_control(ctrl, chosen_val, reload_all=True)
+
+    def _on_hw_slider(self, row: dict, raw_val: float) -> None:
+        if row["updating"]:
+            return
+        ctrl: HardwareControl = row["control"]
+        snapped = snap_to_step(ctrl, round(raw_val))
+        row["entry_var"].set(str(snapped))
+        self.hw_pending_write = (ctrl, snapped)
+        if self.hw_debounce_after is not None:
+            self.root.after_cancel(self.hw_debounce_after)
+        self.hw_debounce_after = self.root.after(120, self._flush_hw_slider)
+
+    def _flush_hw_slider(self) -> None:
+        self.hw_debounce_after = None
+        pending = self.hw_pending_write
+        self.hw_pending_write = None
+        if pending is not None:
+            self._write_hw_control(pending[0], pending[1], reload_all=False)
+
+    def _on_hw_entry(self, row: dict) -> None:
+        ctrl: HardwareControl = row["control"]
+        try:
+            val = snap_to_step(ctrl, int(round(float(row["entry_var"].get()))))
+        except ValueError:
+            row["entry_var"].set(str(ctrl.current))
+            self.parameter_status.set("请输入有效数字。")
+            return
+        row["updating"] = True
+        try:
+            row["scale"].set(val)
+            row["entry_var"].set(str(val))
+        finally:
+            row["updating"] = False
+        self._blur_inputs()
+        self._write_hw_control(ctrl, val, reload_all=False)
+
+    def _write_hw_control(self, control: HardwareControl, value: int, reload_all: bool) -> None:
+        cam = self._active_camera()
+        if cam is None:
+            return
+        self.parameter_status.set(f"正在写入 {control.label}…")
+
+        def _worker() -> None:
+            err = write_control(cam.name, cam.identifier, control, value)
+            if reload_all:
+                updated = read_controls(cam.name, cam.identifier)
+                msg = err or f"已应用 {control.label}：{format_control_value(control, value)}"
+                self.root.after(0, lambda c=updated, m=msg: self._finish_hw_reload(c, m))
+            else:
+                if not err:
+                    control.current = value
+                msg = err or f"已应用 {control.label}：{format_control_value(control, value)}"
+                self.root.after(0, lambda m=msg: self.parameter_status.set(m))
+
+        Thread(target=_worker, daemon=True).start()
+
+    def lock_manual_mode(self) -> None:
+        cam = self._active_camera()
+        if cam is None:
+            return
+        self.parameter_status.set("正在锁定手动曝光、白平衡与对焦…")
+
+        def _worker() -> None:
+            apply_control_map(cam.name, cam.identifier, {"exposure_mode": 1, "wb_mode": 0, "focus_mode": 0})
+            updated = read_controls(cam.name, cam.identifier)
+            self.root.after(
+                0,
+                lambda c=updated: self._finish_hw_reload(c, "已锁定为手动模式（防止色温与曝光漂移）。"),
+            )
+
+        Thread(target=_worker, daemon=True).start()
+
+    def reset_hw_defaults(self) -> None:
+        cam = self._active_camera()
+        if cam is None:
+            return
+        self.parameter_status.set("正在恢复硬件出厂默认值…")
+
+        def _worker() -> None:
+            reset_controls_to_default(cam.name, cam.identifier)
+            updated = read_controls(cam.name, cam.identifier)
+            self.root.after(0, lambda c=updated: self._finish_hw_reload(c, "已恢复硬件出厂默认值。"))
+
+        Thread(target=_worker, daemon=True).start()
 
     def export_presets(self) -> None:
         from tkinter import filedialog
@@ -1529,6 +1804,16 @@ def run(args) -> int:
                 for size in sorted({fmt.size for fmt in formats}):
                     rates = ", ".join(map(fps_text, camera_rates(formats, size)))
                     print(f"  {size_text(size):>11}  {rates} fps")
+                for control in read_controls(camera.name, camera.identifier):
+                    if control.choices:
+                        description = "、".join(control.choices[k] for k in sorted(control.choices))
+                    else:
+                        description = f"{control.minimum}–{control.maximum}，步进 {control.step}"
+                    access = "可调" if control.writable else "当前只读"
+                    print(
+                        f"  {control.label} = {format_control_value(control, control.current)}"
+                        f"（{description}，{access}）"
+                    )
                 success = True
             return int(not success)
         if args.check:
