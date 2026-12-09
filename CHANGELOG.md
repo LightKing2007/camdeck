@@ -2,6 +2,11 @@
 
 All notable changes to **CamDeck** will be documented in this file.
 
+## [1.7.1] - 2026-12-09
+
+### Fixed
+- Hardened auto-updater on both macOS and Windows: disabled local HTTP caching, checked HTTP status codes properly instead of treating GitHub API 403 rate-limit responses as "up to date", and added a rate-limit-free fallback via `github.com/.../releases/latest` redirect.
+
 ## [1.7.0] - 2026-12-09
 
 ### Added

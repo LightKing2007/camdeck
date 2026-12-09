@@ -134,24 +134,64 @@ def compute_file_sha256(path: Path) -> str:
     return hasher.hexdigest().lower()
 
 
+def _fallback_update_from_redirect(
+    current_version: str, platform: str, timeout: float
+) -> UpdateInfo | None:
+    """Fallback when api.github.com hits rate limit: follow /releases/latest redirect."""
+    latest_web = f"{RELEASES_PAGE_URL}/latest"
+    req = urllib.request.Request(
+        latest_web,
+        headers={"User-Agent": USER_AGENT, "Cache-Control": "no-cache"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        final_url = resp.geturl()
+    match = re.search(r"/releases/tag/([^/?#]+)", final_url)
+    if not match:
+        return None
+    tag = match.group(1).strip()
+    if not is_newer_version(tag, current_version):
+        return None
+    version = tag.lstrip("vV")
+    if platform == "win32":
+        asset_name = f"{APP_NAME}-Setup-{version}-win64.exe"
+    elif platform == "darwin":
+        asset_name = f"{APP_NAME}-{version}-macos-universal.zip"
+    else:
+        return None
+    base_dl = f"{RELEASES_PAGE_URL}/download/{tag}"
+    return UpdateInfo(
+        version=version,
+        tag=tag,
+        notes="",
+        html_url=final_url,
+        asset_name=asset_name,
+        asset_url=f"{base_dl}/{asset_name}",
+        checksums_url=f"{base_dl}/SHA256SUMS.txt",
+    )
+
+
 def check_for_update(
     current_version: str = __version__,
     platform: str = sys.platform,
     timeout: float = 8.0,
 ) -> UpdateInfo | None:
-    """Query GitHub Releases API for a newer CamDeck version."""
+    """Query GitHub Releases API (with rate-limit-free redirect fallback)."""
     req = urllib.request.Request(
         LATEST_RELEASE_API,
         headers={
             "Accept": "application/vnd.github+json",
             "User-Agent": USER_AGENT,
+            "Cache-Control": "no-cache",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    if not isinstance(data, dict):
-        return None
-    return parse_release_payload(data, current_version=current_version, platform=platform)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if isinstance(data, dict) and data.get("tag_name"):
+            return parse_release_payload(data, current_version=current_version, platform=platform)
+    except Exception:
+        pass
+    return _fallback_update_from_redirect(current_version, platform, timeout)
 
 
 def download_and_verify(info: UpdateInfo, timeout: float = 120.0) -> Path:

@@ -2989,12 +2989,56 @@ static NSString *find_expected_sha256(NSString *sumsText, NSString *filename) {
     [self checkUpdatesSilent:NO];
 }
 
-- (void)checkUpdatesSilent:(BOOL)silent {
-    if (!silent) self.photoStatus.stringValue = @"正在检查新版本…";
-    NSURL *apiURL = [NSURL URLWithString:@"https://api.github.com/repos/LightKing2007/camdeck/releases/latest"];
-    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:apiURL];
-    req.timeoutInterval = 10.0;
-    [req setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
+- (void)presentUpdateResultWithTag:(NSString *)tag
+                              body:(NSString *)body
+                           htmlURL:(NSString *)htmlURL
+                         assetName:(NSString *)assetName
+                          assetURL:(NSString *)assetURL
+                       checksumURL:(NSString *)checksumURL
+                            silent:(BOOL)silent {
+    NSString *current = @(CAMDECK_VERSION);
+    if (!tag.length || !is_newer_version(tag, current)) {
+        if (!silent) {
+            self.photoStatus.stringValue =
+                [NSString stringWithFormat:@"当前已是最新版本（v%@）。", current];
+            NSAlert *alert = [NSAlert new];
+            alert.messageText = @"当前已是最新版本";
+            alert.informativeText =
+                [NSString stringWithFormat:@"CamDeck v%@ 已是最新版本。", current];
+            [alert runModal];
+        }
+        return;
+    }
+    if (!assetURL.length) return;
+    NSString *summary = body ?: @"";
+    if (summary.length > 400) summary = [[summary substringToIndex:400] stringByAppendingString:@"…"];
+
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = [NSString stringWithFormat:@"发现新版本 CamDeck %@", tag];
+    alert.informativeText =
+        [NSString stringWithFormat:@"当前版本 v%@。\n\n%@", current,
+                                   summary.length ? summary : @"包含最新稳定性与功能优化。"];
+    [alert addButtonWithTitle:@"立即下载并更新"];
+    [alert addButtonWithTitle:@"前往下载页"];
+    [alert addButtonWithTitle:@"稍后再说"];
+    NSModalResponse choice = [alert runModal];
+    if (choice == NSAlertFirstButtonReturn) {
+        [self downloadAndInstallAsset:assetName
+                              fromURL:assetURL
+                          checksumURL:checksumURL
+                              version:tag];
+    } else if (choice == NSAlertSecondButtonReturn) {
+        [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:htmlURL]];
+    }
+}
+
+- (void)checkUpdatesFallbackSilent:(BOOL)silent {
+    NSURL *webURL = [NSURL URLWithString:@"https://github.com/LightKing2007/camdeck/releases/latest"];
+    NSMutableURLRequest *req =
+        [NSMutableURLRequest requestWithURL:webURL
+                                cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                            timeoutInterval:10.0];
+    req.HTTPMethod = @"HEAD";
     [req setValue:[NSString stringWithFormat:@"CamDeck/%s", CAMDECK_VERSION]
 forHTTPHeaderField:@"User-Agent"];
 
@@ -3005,26 +3049,67 @@ forHTTPHeaderField:@"User-Agent"];
               dispatch_async(dispatch_get_main_queue(), ^{
                   CameraWindow *w = weakSelf;
                   if (!w) return;
-                  if (error || !data) {
+                  NSString *finalURL = response.URL.absoluteString ?: @"";
+                  NSRange marker = [finalURL rangeOfString:@"/releases/tag/"];
+                  if (error || marker.location == NSNotFound) {
                       if (!silent) {
                           w.photoStatus.stringValue = @"检查更新失败，请检查网络连接。";
                       }
                       return;
                   }
-                  NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-                  if (![json isKindOfClass:[NSDictionary class]]) return;
-                  NSString *tag = [json[@"tag_name"] isKindOfClass:[NSString class]] ? json[@"tag_name"] : @"";
-                  NSString *current = @(CAMDECK_VERSION);
-                  if (!tag.length || !is_newer_version(tag, current)) {
-                      if (!silent) {
-                          w.photoStatus.stringValue =
-                              [NSString stringWithFormat:@"当前已是最新版本（v%@）。", current];
-                          NSAlert *alert = [NSAlert new];
-                          alert.messageText = @"当前已是最新版本";
-                          alert.informativeText =
-                              [NSString stringWithFormat:@"CamDeck v%@ 已是最新版本。", current];
-                          [alert runModal];
-                      }
+                  NSString *tag = [finalURL substringFromIndex:NSMaxRange(marker)];
+                  NSRange queryPos = [tag rangeOfCharacterFromSet:
+                      [NSCharacterSet characterSetWithCharactersInString:@"/?#"]];
+                  if (queryPos.location != NSNotFound) tag = [tag substringToIndex:queryPos.location];
+                  NSString *ver = [tag stringByTrimmingCharactersInSet:
+                      [NSCharacterSet characterSetWithCharactersInString:@"vV"]];
+                  NSString *assetName = [NSString stringWithFormat:@"CamDeck-%@-macos-universal.zip", ver];
+                  NSString *baseDL =
+                      [NSString stringWithFormat:@"https://github.com/LightKing2007/camdeck/releases/download/%@", tag];
+                  [w presentUpdateResultWithTag:tag
+                                           body:@""
+                                        htmlURL:finalURL
+                                      assetName:assetName
+                                       assetURL:[baseDL stringByAppendingFormat:@"/%@", assetName]
+                                    checksumURL:[baseDL stringByAppendingString:@"/SHA256SUMS.txt"]
+                                         silent:silent];
+              });
+          }];
+    [task resume];
+}
+
+- (void)checkUpdatesSilent:(BOOL)silent {
+    if (!silent) self.photoStatus.stringValue = @"正在检查新版本…";
+    NSURL *apiURL = [NSURL URLWithString:@"https://api.github.com/repos/LightKing2007/camdeck/releases/latest"];
+    NSMutableURLRequest *req =
+        [NSMutableURLRequest requestWithURL:apiURL
+                                cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                            timeoutInterval:10.0];
+    [req setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
+    [req setValue:@"no-cache" forHTTPHeaderField:@"Cache-Control"];
+    [req setValue:[NSString stringWithFormat:@"CamDeck/%s", CAMDECK_VERSION]
+forHTTPHeaderField:@"User-Agent"];
+
+    __weak CameraWindow *weakSelf = self;
+    NSURLSessionDataTask *task = [NSURLSession.sharedSession
+        dataTaskWithRequest:req
+          completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+              dispatch_async(dispatch_get_main_queue(), ^{
+                  CameraWindow *w = weakSelf;
+                  if (!w) return;
+                  NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]]
+                                         ? ((NSHTTPURLResponse *)response).statusCode
+                                         : 0;
+                  NSDictionary *json = (!error && status == 200 && data)
+                                           ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil]
+                                           : nil;
+                  NSString *tag = ([json isKindOfClass:[NSDictionary class]] &&
+                                   [json[@"tag_name"] isKindOfClass:[NSString class]])
+                                      ? json[@"tag_name"]
+                                      : @"";
+                  if (!tag.length) {
+                      // Fallback to rate-limit-free GitHub web redirect
+                      [w checkUpdatesFallbackSilent:silent];
                       return;
                   }
 
@@ -3042,31 +3127,17 @@ forHTTPHeaderField:@"User-Agent"];
                           checksumURL = url;
                       }
                   }
-                  if (!assetURL) return;
-
                   NSString *htmlURL = [json[@"html_url"] isKindOfClass:[NSString class]]
                                           ? json[@"html_url"]
                                           : @"https://github.com/LightKing2007/camdeck/releases";
                   NSString *body = [json[@"body"] isKindOfClass:[NSString class]] ? json[@"body"] : @"";
-                  if (body.length > 400) body = [[body substringToIndex:400] stringByAppendingString:@"…"];
-
-                  NSAlert *alert = [NSAlert new];
-                  alert.messageText = [NSString stringWithFormat:@"发现新版本 CamDeck %@", tag];
-                  alert.informativeText =
-                      [NSString stringWithFormat:@"当前版本 v%@。\n\n%@", current,
-                                                 body.length ? body : @"包含最新稳定性与功能优化。"];
-                  [alert addButtonWithTitle:@"立即下载并更新"];
-                  [alert addButtonWithTitle:@"前往下载页"];
-                  [alert addButtonWithTitle:@"稍后再说"];
-                  NSModalResponse choice = [alert runModal];
-                  if (choice == NSAlertFirstButtonReturn) {
-                      [w downloadAndInstallAsset:assetName
-                                         fromURL:assetURL
-                                     checksumURL:checksumURL
-                                         version:tag];
-                  } else if (choice == NSAlertSecondButtonReturn) {
-                      [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:htmlURL]];
-                  }
+                  [w presentUpdateResultWithTag:tag
+                                           body:body
+                                        htmlURL:htmlURL
+                                      assetName:assetName
+                                       assetURL:assetURL
+                                    checksumURL:checksumURL
+                                         silent:silent];
               });
           }];
     [task resume];
