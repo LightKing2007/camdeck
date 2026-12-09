@@ -428,6 +428,7 @@ class CameraWindow:
         root.geometry("1220x740")
         root.minsize(920, 560)
         root.protocol("WM_DELETE_WINDOW", self.close)
+        self._apply_window_icon()
 
         self.store = PresetStore()
         self.saved_config = self.store.load_config()
@@ -630,6 +631,20 @@ class CameraWindow:
         self.refresh()
         root.after(40, self.tick)
         root.after(2500, lambda: self.check_updates(silent=True))
+
+    def _apply_window_icon(self) -> None:
+        candidates = []
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(Path(meipass) / "AppIcon.ico")
+        candidates.append(Path(__file__).resolve().parents[2] / "packaging" / "windows" / "AppIcon.ico")
+        for candidate in candidates:
+            if candidate.is_file():
+                try:
+                    self.root.iconbitmap(default=str(candidate))
+                except Exception:
+                    pass
+                break
 
     def _format_label(self, key: str) -> str:
         return VALID_IMAGE_FORMATS.get(key, VALID_IMAGE_FORMATS["jpg95"])[0]

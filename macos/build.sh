@@ -38,6 +38,11 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 INFO_PLIST="$APP_BUNDLE/Contents/Info.plist"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@BUILD_NUMBER@/$BUILD_NUMBER/g" "$PLIST_TEMPLATE" > "$INFO_PLIST"
 
+ICON_FILE="$ROOT_DIR/macos/Resources/AppIcon.icns"
+if [[ -f "$ICON_FILE" ]]; then
+    cp "$ICON_FILE" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+fi
+
 COMMON_FLAGS=(
     -fobjc-arc
     -O2

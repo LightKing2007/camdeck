@@ -6,8 +6,11 @@ from PyInstaller.utils.hooks import collect_all
 
 ROOT = Path(SPECPATH).resolve().parents[1]
 ENTRYPOINT = ROOT / "src" / "camdeck" / "__main__.py"
+ICON_PATH = ROOT / "packaging" / "windows" / "AppIcon.ico"
 
 datas, binaries, hiddenimports = collect_all("imageio_ffmpeg")
+if ICON_PATH.is_file():
+    datas.append((str(ICON_PATH), "."))
 hiddenimports += ["PIL._tkinter_finder"]
 
 a = Analysis(
@@ -36,6 +39,7 @@ exe = EXE(
     strip=False,
     upx=False,
     console=False,
+    icon=str(ICON_PATH) if ICON_PATH.is_file() else None,
     disable_windowed_traceback=False,
 )
 

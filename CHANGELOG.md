@@ -2,6 +2,11 @@
 
 All notable changes to **CamDeck** will be documented in this file.
 
+## [1.4.1] - 2026-12-09
+
+### Added
+- **Custom App Icon**: Added high-resolution CamDeck application icon (`assets/icon.png`, macOS multi-resolution `AppIcon.icns`, and Windows multi-resolution `AppIcon.ico`) integrated across macOS `.app`/`.dmg`, Windows `.exe`/window titlebar, and Inno Setup installer.
+
 ## [1.4.0] - 2026-12-09
 
 ### Added

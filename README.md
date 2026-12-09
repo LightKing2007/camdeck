@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/icon.png" width="128" height="128" alt="CamDeck Icon">
+</p>
+
 # CamDeck
 
 轻量级跨平台摄像头控制台，支持 **macOS（原生 AppKit / CoreMediaIO / IOKit UVC）** 与 **Windows（DirectShow / FFmpeg / Tkinter）**。

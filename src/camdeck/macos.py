@@ -28,6 +28,7 @@ def _app_info() -> dict[str, object]:
         "CFBundleName": APP_NAME,
         "CFBundleIdentifier": BUNDLE_ID,
         "CFBundleExecutable": APP_NAME,
+        "CFBundleIconFile": "AppIcon",
         "CFBundlePackageType": "APPL",
         "CFBundleVersion": __version__,
         "CFBundleShortVersionString": __version__,
@@ -77,6 +78,11 @@ def build_app() -> tuple[Path, Path]:
             return app, executable
 
         executable.parent.mkdir(parents=True, exist_ok=True)
+        resources_dir = app / "Contents" / "Resources"
+        resources_dir.mkdir(parents=True, exist_ok=True)
+        icon_src = _repo_root() / "macos" / "Resources" / "AppIcon.icns"
+        if icon_src.is_file():
+            (resources_dir / "AppIcon.icns").write_bytes(icon_src.read_bytes())
         info.write_bytes(plist_bytes)
         pending = build_dir / f"{APP_NAME}.pending"
         print(f"正在编译 macOS 原生组件 {APP_NAME}…", file=sys.stderr)
