@@ -2,6 +2,11 @@
 
 All notable changes to **CamDeck** will be documented in this file.
 
+## [1.7.2] - 2026-12-09
+
+### Fixed
+- Automatically clean up leftover `camdeck-update-*` temporary download folders on app startup and on update error paths on both macOS and Windows.
+
 ## [1.7.1] - 2026-12-09
 
 ### Fixed

@@ -34,6 +34,7 @@ from camdeck.dataset import (
 from camdeck.updater import (
     UpdateInfo,
     check_for_update,
+    cleanup_update_temp_files,
     download_and_verify,
     launch_windows_installer,
 )
@@ -739,6 +740,7 @@ class CameraWindow:
         self.refresh()
         root.focus_set()
         root.after(40, self.tick)
+        Thread(target=cleanup_update_temp_files, daemon=True).start()
         root.after(2500, lambda: self.check_updates(silent=True))
 
     def _apply_window_icon(self) -> None:

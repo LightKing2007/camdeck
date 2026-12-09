@@ -1914,6 +1914,9 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
     [self.window makeFirstResponder:nil];
     [NSApp activateIgnoringOtherApps:YES];
     [self reloadCameras:nil];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        cleanup_update_temp_dirs();
+    });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
                        [self checkUpdatesSilent:YES];
@@ -2985,6 +2988,17 @@ static NSString *find_expected_sha256(NSString *sumsText, NSString *filename) {
     return nil;
 }
 
+static void cleanup_update_temp_dirs(void) {
+    NSString *tmp = NSTemporaryDirectory();
+    NSArray<NSString *> *items = [NSFileManager.defaultManager contentsOfDirectoryAtPath:tmp error:nil];
+    for (NSString *name in items) {
+        if ([name hasPrefix:@"camdeck-update-"]) {
+            [NSFileManager.defaultManager removeItemAtPath:[tmp stringByAppendingPathComponent:name]
+                                                     error:nil];
+        }
+    }
+}
+
 - (void)checkUpdatesManually:(id)sender {
     [self checkUpdatesSilent:NO];
 }
@@ -3179,6 +3193,7 @@ forHTTPHeaderField:@"User-Agent"];
                       NSString *expected = find_expected_sha256(sumsText ?: @"", assetName);
                       NSString *actual = sha256_of_file(zipURL);
                       if (expected.length && ![expected isEqualToString:actual]) {
+                          [NSFileManager.defaultManager removeItemAtURL:stageURL error:nil];
                           dispatch_async(dispatch_get_main_queue(), ^{
                               weakSelf.photoStatus.stringValue = @"安装包 SHA256 校验失败，已中止更新。";
                           });
@@ -3196,6 +3211,7 @@ forHTTPHeaderField:@"User-Agent"];
               NSURL *extractedApp = [stageURL URLByAppendingPathComponent:@"CamDeck.app"];
               if (unzip.terminationStatus != 0 ||
                   ![NSFileManager.defaultManager fileExistsAtPath:extractedApp.path]) {
+                  [NSFileManager.defaultManager removeItemAtURL:stageURL error:nil];
                   dispatch_async(dispatch_get_main_queue(), ^{
                       weakSelf.photoStatus.stringValue = @"解压更新包失败。";
                   });

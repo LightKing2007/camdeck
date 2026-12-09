@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -194,26 +195,40 @@ def check_for_update(
     return _fallback_update_from_redirect(current_version, platform, timeout)
 
 
+def cleanup_update_temp_files() -> None:
+    """Remove leftover `camdeck-update-*` staging directories in the OS temp folder."""
+    tmp_root = Path(tempfile.gettempdir())
+    try:
+        for entry in tmp_root.iterdir():
+            if entry.is_dir() and entry.name.startswith("camdeck-update-"):
+                shutil.rmtree(entry, ignore_errors=True)
+    except OSError:
+        pass
+
+
 def download_and_verify(info: UpdateInfo, timeout: float = 120.0) -> Path:
     """Download the release asset to a temp folder and verify its SHA256 checksum if available."""
     target_dir = Path(tempfile.mkdtemp(prefix="camdeck-update-"))
     target_path = target_dir / info.asset_name
 
-    req = urllib.request.Request(info.asset_url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp, target_path.open("wb") as out:
-        while chunk := resp.read(65536):
-            out.write(chunk)
+    try:
+        req = urllib.request.Request(info.asset_url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=timeout) as resp, target_path.open("wb") as out:
+            while chunk := resp.read(65536):
+                out.write(chunk)
 
-    if info.checksums_url:
-        cs_req = urllib.request.Request(info.checksums_url, headers={"User-Agent": USER_AGENT})
-        with urllib.request.urlopen(cs_req, timeout=15.0) as resp:
-            sums = parse_sha256sums(resp.read().decode("utf-8", errors="replace"))
-        expected = sums.get(info.asset_name)
-        if expected:
-            actual = compute_file_sha256(target_path)
-            if actual != expected:
-                target_path.unlink(missing_ok=True)
-                raise RuntimeError("下载的安装包 SHA256 校验失败，已中止更新。")
+        if info.checksums_url:
+            cs_req = urllib.request.Request(info.checksums_url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(cs_req, timeout=15.0) as resp:
+                sums = parse_sha256sums(resp.read().decode("utf-8", errors="replace"))
+            expected = sums.get(info.asset_name)
+            if expected:
+                actual = compute_file_sha256(target_path)
+                if actual != expected:
+                    raise RuntimeError("下载的安装包 SHA256 校验失败，已中止更新。")
+    except Exception:
+        shutil.rmtree(target_dir, ignore_errors=True)
+        raise
     return target_path
 
 
