@@ -47,6 +47,8 @@ PROCESS_CLOSE_TIMEOUT = 3.0
 STABILIZE_FRAMES = 6
 STABILIZE_MAX_WINDOW = 0.65
 OVERLAY_MODES = ("无", "中心十字", "九宫格", "1:1 方框")
+ZOOM_MODES = ("1× 全景", "2× 中心", "4× 中心", "8× 中心")
+ZOOM_FACTORS = {"1× 全景": 1, "2× 中心": 2, "4× 中心": 4, "8× 中心": 8}
 probe_details: deque[str] = deque(maxlen=10)
 
 
@@ -438,7 +440,7 @@ class CameraWindow:
         self.measured_fps = "正在测量"
         self.preview_image = None
         self.preview_draw_rect: tuple[float, float, float, float] | None = None
-        self.last_guide_state: tuple[str, tuple[float, float, float, float] | None] | None = None
+        self.last_guide_state: tuple[str, int, tuple[float, float, float, float] | None] | None = None
         self.flash_until: float = 0.0
         self.last_focus_ui_update: float = 0.0
 
@@ -467,6 +469,7 @@ class CameraWindow:
         self.delay_var = tk.StringVar(value=str(self.saved_config.get("delay", "0")))
         self.format_var = tk.StringVar(value=self._format_label(self.saved_config.get("format_key", "jpg95")))
         self.overlay_var = tk.StringVar(value=str(self.saved_config.get("overlay", "中心十字")))
+        self.zoom_var = tk.StringVar(value="1× 全景")
         self.preset_var = tk.StringVar()
 
         body = ttk.Frame(root, padding=10)
@@ -480,6 +483,13 @@ class CameraWindow:
         self.rate_menu = self.menu(toolbar, "帧率", 7, self.start_preview)
         self.refresh_button = ttk.Button(toolbar, text="刷新设备", command=self.refresh)
         self.refresh_button.pack(side="left", padx=(0, 10))
+
+        ttk.Label(toolbar, text="对焦放大").pack(side="left", padx=(0, 4))
+        self.zoom_menu = ttk.Combobox(
+            toolbar, width=8, state="readonly", textvariable=self.zoom_var, values=ZOOM_MODES
+        )
+        self.zoom_menu.pack(side="left", padx=(0, 8))
+        self.zoom_menu.bind("<<ComboboxSelected>>", lambda _e: self.on_zoom_changed())
 
         ttk.Label(toolbar, text="辅助线").pack(side="left", padx=(0, 4))
         self.overlay_menu = ttk.Combobox(
@@ -515,20 +525,20 @@ class CameraWindow:
         sidebar.pack(side="right", fill="y")
         sidebar.pack_propagate(False)
 
-        # Dataset & capture section
-        ds_frame = ttk.LabelFrame(sidebar, text="中药饮片数据集采集", padding=8)
+        # Capture & archive section
+        ds_frame = ttk.LabelFrame(sidebar, text="图像采集与归档", padding=8)
         ds_frame.pack(fill="x", pady=(0, 8))
 
         folder_row = ttk.Frame(ds_frame)
         folder_row.pack(fill="x", pady=(0, 6))
-        self.folder_button = ttk.Button(folder_row, text="选择数据集目录…", command=self.choose_single_folder)
+        self.folder_button = ttk.Button(folder_row, text="选择保存目录…", command=self.choose_single_folder)
         self.folder_button.pack(side="left", fill="x", expand=True, padx=(0, 4))
         self.open_folder_button = ttk.Button(folder_row, text="打开目录", command=self.open_folder)
         self.open_folder_button.pack(side="right")
 
         label_row = ttk.Frame(ds_frame)
         label_row.pack(fill="x", pady=(0, 4))
-        ttk.Label(label_row, text="饮片类别").pack(side="left", padx=(0, 6))
+        ttk.Label(label_row, text="分类标签").pack(side="left", padx=(0, 6))
         self.label_entry = ttk.Entry(label_row, textvariable=self.label_var)
         self.label_entry.pack(side="left", fill="x", expand=True)
         self.label_var.trace_add("write", lambda *_args: self.update_label_count())
@@ -561,7 +571,7 @@ class CameraWindow:
 
         self.auto_trigger_check = ttk.Checkbutton(
             ds_frame,
-            text="静止自动拍（摆料抽手稳定后触发）",
+            text="静止自动拍（放置稳定后触发）",
             variable=self.auto_trigger_var,
             command=self.on_auto_trigger_toggle,
         )
@@ -612,6 +622,8 @@ class CameraWindow:
         root.bind("<space>", self._on_space_key)
         root.bind("<Control-z>", self._on_undo_key)
         root.bind("<Control-Z>", self._on_undo_key)
+        root.bind("<KeyPress-z>", self._on_zoom_key)
+        root.bind("<KeyPress-Z>", self._on_zoom_key)
 
         self.reload_presets_menu()
         self.update_label_count()
@@ -640,6 +652,22 @@ class CameraWindow:
     def _on_undo_key(self, _event) -> None:
         if not self._is_typing():
             self.undo_last_photo()
+
+    def _on_zoom_key(self, event) -> None:
+        if self._is_typing() or (event.state & 0x4):
+            return
+        idx = ZOOM_MODES.index(self.zoom_var.get()) if self.zoom_var.get() in ZOOM_MODES else 0
+        self.zoom_var.set(ZOOM_MODES[(idx + 1) % len(ZOOM_MODES)])
+        self.on_zoom_changed()
+
+    def _zoom_factor(self) -> int:
+        return ZOOM_FACTORS.get(self.zoom_var.get(), 1)
+
+    def on_zoom_changed(self) -> None:
+        self.redraw_guides(force=True)
+        frame = self.ready_frame()
+        if frame is not None:
+            self.draw_preview(frame)
 
     def menu(self, parent, label, width, action):
         from tkinter import ttk
@@ -670,20 +698,20 @@ class CameraWindow:
             if self.single_folder is None:
                 self.auto_trigger_var.set(False)
                 return
-            self.photo_status.set("静止自动拍已开启：放好饮片抽手稳定后将自动拍摄。")
+            self.photo_status.set("静止自动拍已开启：目标放置稳定后将自动拍摄。")
         else:
             self.photo_status.set("静止自动拍已关闭。")
 
     def update_label_count(self) -> None:
         if self.single_folder is None:
-            self.label_count_var.set("未选择数据集目录")
+            self.label_count_var.set("未选择保存目录")
             return
         label = sanitize_label(self.label_var.get())
         total = count_label_photos(self.single_folder, label)
         if label:
-            self.label_count_var.set(f"当前类别「{label}」已拍：{total} 张")
+            self.label_count_var.set(f"当前分组「{label}」已拍：{total} 张")
         else:
-            self.label_count_var.set(f"根目录已拍：{total} 张（填写类别可自动建子文件夹）")
+            self.label_count_var.set(f"根目录已拍：{total} 张（填标签自动建子文件夹）")
 
     def ready_frame(self) -> Frame | None:
         frame = self.stream.latest if self.stream and not self.stream.done.is_set() else None
@@ -858,11 +886,23 @@ class CameraWindow:
 
     def redraw_guides(self, force: bool = True) -> None:
         mode = self.overlay_var.get()
-        state = (mode, self.preview_draw_rect)
+        zoom = self._zoom_factor()
+        state = (mode, zoom, self.preview_draw_rect)
         if not force and state == self.last_guide_state:
             return
         self.last_guide_state = state
         self.preview.delete("guide")
+        if zoom > 1:
+            self.preview.create_rectangle(10, 10, 232, 34, fill="#008c46", outline="", tags="guide")
+            self.preview.create_text(
+                18,
+                22,
+                anchor="w",
+                text=f"中心放大 {zoom}×（对焦预览 · 快捷键 Z）",
+                fill="#ffffff",
+                font=("TkDefaultFont", 9, "bold"),
+                tags="guide",
+            )
         if mode == "无" or self.preview_draw_rect is None:
             return
         x0, y0, x1, y1 = self.preview_draw_rect
@@ -893,7 +933,20 @@ class CameraWindow:
 
         image = Image.frombytes("RGB", frame.size, frame.rgb)
         width, height = max(1, self.preview.winfo_width()), max(1, self.preview.winfo_height())
-        image.thumbnail((width, height), Image.Resampling.BILINEAR)
+        zoom = self._zoom_factor()
+        if zoom > 1:
+            fw, fh = image.size
+            cw = max(16, fw // zoom)
+            ch = max(16, fh // zoom)
+            left = (fw - cw) // 2
+            top = (fh - ch) // 2
+            image = image.crop((left, top, left + cw, top + ch))
+            scale = min(width / image.width, height / image.height)
+            tw, th = max(1, int(image.width * scale)), max(1, int(image.height * scale))
+            resample = Image.Resampling.NEAREST if zoom >= 4 else Image.Resampling.BILINEAR
+            image = image.resize((tw, th), resample)
+        else:
+            image.thumbnail((width, height), Image.Resampling.BILINEAR)
         dw, dh = image.size
         self.preview_draw_rect = ((width - dw) / 2, (height - dh) / 2, (width + dw) / 2, (height + dh) / 2)
         self.preview_image = ImageTk.PhotoImage(image)
@@ -919,10 +972,10 @@ class CameraWindow:
         return Path(selected) if selected else None
 
     def choose_single_folder(self) -> None:
-        folder = self.choose_folder("选择数据集保存根目录")
+        folder = self.choose_folder("选择照片保存根目录")
         if folder is not None:
             self.single_folder = self.last_folder = folder
-            self.photo_status.set(f"数据集根目录：{folder}")
+            self.photo_status.set(f"保存根目录：{folder}")
             self.update_label_count()
             self.save_current_config()
 
@@ -1262,7 +1315,7 @@ class CameraWindow:
                 self.last_focus_ui_update = now
                 state_tag = ""
                 if self.auto_trigger_var.get():
-                    state_tag = " · 等待放料" if self.auto_tracker.state == "IDLE" else " · 检测稳定中…"
+                    state_tag = " · 等待目标" if self.auto_tracker.state == "IDLE" else " · 检测稳定中…"
                 self.focus_status.set(
                     f"清晰度 {self.sharpness:4.0f}（峰值 {self.peak_sharpness:4.0f}）· 抖动 {self.motion:4.1f}{state_tag}"
                 )

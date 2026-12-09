@@ -2,6 +2,14 @@
 
 All notable changes to **CamDeck** will be documented in this file.
 
+## [1.4.0] - 2026-12-09
+
+### Added
+- **Center Focus Loupe / Magnification (`1×` / `2×` / `4×` / `8×`, shortcut `Z`)**: Magnifies the exact center of the live preview (GPU-accelerated layer transform on macOS; true full-resolution center crop on Windows) to verify manual lens focus precision without affecting full-resolution photo captures.
+
+### Changed
+- Generalized UI copy and documentation to keep CamDeck clean and domain-agnostic for any industrial or desktop camera capture workflow.
+
 ## [1.3.0] - 2026-12-09
 
 ### Added

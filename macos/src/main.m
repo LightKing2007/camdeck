@@ -1223,8 +1223,36 @@ static CameraStream *start_camera(AVCaptureDevice *device, NSString *size, doubl
 
 typedef enum { OverlayNone = 0, OverlayCrosshair = 1, OverlayGrid = 2, OverlaySquare = 3 } OverlayMode;
 
+@interface PreviewHostView : NSView
+@property(weak) CALayer *videoLayer;
+@property CGFloat zoomFactor;
+- (void)applyVideoTransform;
+@end
+
+@implementation PreviewHostView
+- (void)applyVideoTransform {
+    CALayer *layer = self.videoLayer;
+    if (!layer) return;
+    CGFloat z = self.zoomFactor > 1.0 ? self.zoomFactor : 1.0;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    layer.anchorPoint = CGPointMake(0.5, 0.5);
+    layer.bounds = self.bounds;
+    layer.position = CGPointMake(NSMidX(self.bounds), NSMidY(self.bounds));
+    layer.transform = CATransform3DMakeScale(z, z, 1.0);
+    layer.magnificationFilter = (z >= 4.0) ? kCAFilterNearest : kCAFilterLinear;
+    [CATransaction commit];
+}
+
+- (void)layout {
+    [super layout];
+    [self applyVideoTransform];
+}
+@end
+
 @interface OverlayView : NSView
 @property OverlayMode mode;
+@property CGFloat zoomFactor;
 @property BOOL flashing;
 @end
 
@@ -1240,6 +1268,20 @@ typedef enum { OverlayNone = 0, OverlayCrosshair = 1, OverlayGrid = 2, OverlaySq
         NSBezierPath *border = [NSBezierPath bezierPathWithRect:NSInsetRect(bounds, 2, 2)];
         border.lineWidth = 4.0;
         [border stroke];
+    }
+    if (self.zoomFactor > 1.0) {
+        NSString *badge =
+            [NSString stringWithFormat:@"中心放大 %.0f×（对焦预览 · 快捷键 Z）", self.zoomFactor];
+        NSDictionary *attrs = @{
+            NSFontAttributeName : [NSFont boldSystemFontOfSize:12],
+            NSForegroundColorAttributeName : NSColor.whiteColor,
+        };
+        NSSize textSize = [badge sizeWithAttributes:attrs];
+        NSRect pill = NSMakeRect(12, NSHeight(bounds) - textSize.height - 20, textSize.width + 16,
+                                 textSize.height + 8);
+        [[NSColor colorWithRed:0.0 green:0.55 blue:0.28 alpha:0.86] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:pill xRadius:6 yRadius:6] fill];
+        [badge drawAtPoint:NSMakePoint(pill.origin.x + 8, pill.origin.y + 4) withAttributes:attrs];
     }
     if (self.mode == OverlayNone) return;
 
@@ -1390,10 +1432,10 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
 
 @interface CameraWindow : NSObject <NSApplicationDelegate, NSTextFieldDelegate>
 @property NSWindow *window;
-@property NSView *preview;
+@property PreviewHostView *preview;
 @property OverlayView *overlayView;
 @property NSTextField *status, *focusStatus, *parameterStatus, *photoStatus, *labelCountStatus;
-@property NSPopUpButton *cameraMenu, *sizeMenu, *fpsMenu, *overlayMenu, *formatMenu, *delayMenu;
+@property NSPopUpButton *cameraMenu, *sizeMenu, *fpsMenu, *overlayMenu, *zoomMenu, *formatMenu, *delayMenu;
 @property NSPopUpButton *presetMenu;
 @property NSButton *reloadButton, *resetPeakButton;
 @property NSButton *photoButton, *singlePhotoButton, *undoPhotoButton, *singleFolderButton, *openPhotosButton;
@@ -1460,6 +1502,11 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
     self.overlayMenu.target = self;
     self.overlayMenu.action = @selector(overlayChanged:);
 
+    self.zoomMenu = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    [self.zoomMenu addItemsWithTitles:@[ @"1× 全景", @"2× 中心", @"4× 中心", @"8× 中心" ]];
+    self.zoomMenu.target = self;
+    self.zoomMenu.action = @selector(zoomChanged:);
+
     self.cameraMenu.target = self;
     self.cameraMenu.action = @selector(cameraChanged:);
     [self.cameraMenu.widthAnchor constraintLessThanOrEqualToConstant:220].active = YES;
@@ -1477,6 +1524,7 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
         [NSTextField labelWithString:@"分辨率"], self.sizeMenu,
         [NSTextField labelWithString:@"帧率"], self.fpsMenu,
         self.reloadButton,
+        [NSTextField labelWithString:@"对焦放大"], self.zoomMenu,
         [NSTextField labelWithString:@"辅助线"], self.overlayMenu,
         self.resetPeakButton,
         updateButton
@@ -1484,7 +1532,8 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
     topBar.spacing = 8;
 
     // Preview + overlay
-    self.preview = [NSView new];
+    self.preview = [PreviewHostView new];
+    self.preview.zoomFactor = 1.0;
     self.preview.wantsLayer = YES;
     self.preview.layer = [CALayer layer];
     self.preview.layer.backgroundColor = NSColor.blackColor.CGColor;
@@ -1554,17 +1603,17 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
         [statusBar.bottomAnchor constraintEqualToAnchor:leftPane.bottomAnchor],
     ]];
 
-    // Right sidebar: Dataset + Batch + UVC Controls + Presets
-    self.singleFolderButton = button(@"选择数据集目录…", self, @selector(chooseSinglePhotoDirectory:));
+    // Right sidebar: Capture + Batch + UVC Controls + Presets
+    self.singleFolderButton = button(@"选择保存目录…", self, @selector(chooseSinglePhotoDirectory:));
     self.openPhotosButton = button(@"打开目录", self, @selector(openPhotos:));
     NSStackView *dirRow = [NSStackView stackViewWithViews:@[ self.singleFolderButton, self.openPhotosButton ]];
     dirRow.spacing = 6;
 
     self.labelField = [NSTextField textFieldWithString:[defaults stringForKey:@"datasetLabel"] ?: @""];
-    self.labelField.placeholderString = @"例如：黄芪_切片";
+    self.labelField.placeholderString = @"可选，例如：样本A";
     self.labelField.delegate = self;
     NSStackView *labelRow =
-        [NSStackView stackViewWithViews:@[ [NSTextField labelWithString:@"饮片类别"], self.labelField ]];
+        [NSStackView stackViewWithViews:@[ [NSTextField labelWithString:@"分类标签"], self.labelField ]];
     labelRow.spacing = 6;
 
     self.labelCountStatus = [NSTextField labelWithString:@""];
@@ -1600,7 +1649,7 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
         [defaults objectForKey:@"stabilize"] ? ([defaults boolForKey:@"stabilize"] ? NSControlStateValueOn : NSControlStateValueOff)
                                              : NSControlStateValueOn;
 
-    self.autoTriggerCheck = [NSButton checkboxWithTitle:@"静止自动拍（摆料抽手稳定后触发）"
+    self.autoTriggerCheck = [NSButton checkboxWithTitle:@"静止自动拍（放置稳定后触发）"
                                                  target:self
                                                  action:@selector(autoTriggerToggled:)];
     self.autoTriggerCheck.state = NSControlStateValueOff;
@@ -1685,7 +1734,7 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
                                                    forOrientation:NSLayoutConstraintOrientationHorizontal];
 
     NSStackView *sidebar = [NSStackView stackViewWithViews:@[
-        section_header(@"中药饮片数据集采集"),
+        section_header(@"图像采集与归档"),
         dirRow, labelRow, self.labelCountStatus, fmtDelayRow,
         self.stabilizeCheck, self.autoTriggerCheck, captureRow, batchRow, self.photoStatus,
         section_header(@"UVC 硬件参数与预设"),
@@ -1748,6 +1797,12 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
             [w undoLastPhoto:nil];
             return nil;
         }
+        if (!(event.modifierFlags &
+              (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption)) &&
+            [event.charactersIgnoringModifiers.lowercaseString isEqualToString:@"z"]) {
+            [w cycleZoom:nil];
+            return nil;
+        }
         return event;
     }];
 
@@ -1797,17 +1852,17 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
 
 - (void)updateLabelCount {
     if (!self.singlePhotoDirectory) {
-        self.labelCountStatus.stringValue = @"未选择数据集根目录";
+        self.labelCountStatus.stringValue = @"未选择保存根目录";
         return;
     }
     NSString *clean = sanitize_label(self.labelField.stringValue);
     NSUInteger count = count_label_photos(self.singlePhotoDirectory, clean);
     if (clean.length) {
         self.labelCountStatus.stringValue =
-            [NSString stringWithFormat:@"当前类别「%@」已拍：%lu 张", clean, (unsigned long)count];
+            [NSString stringWithFormat:@"当前分组「%@」已拍：%lu 张", clean, (unsigned long)count];
     } else {
         self.labelCountStatus.stringValue =
-            [NSString stringWithFormat:@"根目录已拍：%lu 张（填类别自动建子文件夹）", (unsigned long)count];
+            [NSString stringWithFormat:@"根目录已拍：%lu 张（填标签自动建子文件夹）", (unsigned long)count];
     }
 }
 
@@ -1815,6 +1870,26 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
     self.overlayView.mode = (OverlayMode)self.overlayMenu.indexOfSelectedItem;
     [self.overlayView setNeedsDisplay:YES];
     [self savePreferences:nil];
+}
+
+- (CGFloat)selectedZoomFactor {
+    static const CGFloat factors[] = {1.0, 2.0, 4.0, 8.0};
+    NSInteger idx = self.zoomMenu.indexOfSelectedItem;
+    return (idx >= 0 && idx < 4) ? factors[idx] : 1.0;
+}
+
+- (void)zoomChanged:(id)sender {
+    CGFloat z = [self selectedZoomFactor];
+    self.preview.zoomFactor = z;
+    [self.preview applyVideoTransform];
+    self.overlayView.zoomFactor = z;
+    [self.overlayView setNeedsDisplay:YES];
+}
+
+- (void)cycleZoom:(id)sender {
+    NSInteger next = (self.zoomMenu.indexOfSelectedItem + 1) % 4;
+    [self.zoomMenu selectItemAtIndex:next];
+    [self zoomChanged:nil];
 }
 
 - (void)resetPeak:(id)sender {
@@ -1825,12 +1900,12 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
     [self.autoTrigger reset];
     if (self.autoTriggerCheck.state == NSControlStateValueOn) {
         if (!self.singlePhotoDirectory) {
-            [self choosePhotoDirectory:@"选择数据集保存根目录"
+            [self choosePhotoDirectory:@"选择照片保存根目录"
                             completion:^(NSURL *directory) {
                                 [self setSinglePhotoFolder:directory];
                             }];
         }
-        self.photoStatus.stringValue = @"静止自动拍已开启：摆好饮片抽手稳定后自动拍照。";
+        self.photoStatus.stringValue = @"静止自动拍已开启：目标放置稳定后自动拍照。";
     } else {
         self.photoStatus.stringValue = @"静止自动拍已关闭。";
     }
@@ -1898,14 +1973,14 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
     self.singlePhotoDirectory = directory;
     self.lastPhotoDirectory = directory;
     self.singleFolderButton.toolTip = directory.path;
-    self.photoStatus.stringValue = [@"数据集根目录：" stringByAppendingString:directory.path];
+    self.photoStatus.stringValue = [@"保存根目录：" stringByAppendingString:directory.path];
     [self savePreferences:nil];
     [self updateLabelCount];
     [self updatePhotoActions];
 }
 
 - (void)chooseSinglePhotoDirectory:(id)sender {
-    [self choosePhotoDirectory:@"选择数据集保存根目录"
+    [self choosePhotoDirectory:@"选择照片保存根目录"
                     completion:^(NSURL *directory) {
                         [self setSinglePhotoFolder:directory];
                     }];
@@ -1931,7 +2006,7 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
         return;
     }
     if (isAuto) return;
-    [self choosePhotoDirectory:@"选择数据集保存根目录"
+    [self choosePhotoDirectory:@"选择照片保存根目录"
                     completion:^(NSURL *directory) {
                         [self setSinglePhotoFolder:directory];
                         NSTimeInterval delay = (NSTimeInterval)self.delayMenu.indexOfSelectedItem;
@@ -2483,11 +2558,11 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
 - (void)attachPreview:(AVSampleBufferDisplayLayer *)layer {
     [self.previewLayer removeFromSuperlayer];
     self.previewLayer = layer;
+    self.preview.videoLayer = layer;
     if (!layer) return;
-    self.previewLayer.frame = self.preview.bounds;
-    self.previewLayer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
     self.previewLayer.videoGravity = AVLayerVideoGravityResizeAspect;
     [self.preview.layer insertSublayer:self.previewLayer atIndex:0];
+    [self.preview applyVideoTransform];
 }
 
 - (void)start:(id)sender {
@@ -2559,7 +2634,7 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
                     if (!window || generation != window.generation) return;
                     if (sharpness > window.peakSharpness) window.peakSharpness = sharpness;
                     BOOL autoOn = (window.autoTriggerCheck.state == NSControlStateValueOn);
-                    NSString *tag = autoOn ? (window.autoTrigger.moving ? @" · 检测稳定中…" : @" · 等待放料") : @"";
+                    NSString *tag = autoOn ? (window.autoTrigger.moving ? @" · 检测稳定中…" : @" · 等待目标") : @"";
                     window.focusStatus.stringValue =
                         [NSString stringWithFormat:@"清晰度 %.0f（峰值 %.0f）· 抖动 %.1f%@",
                                                    sharpness, window.peakSharpness, motion, tag];
