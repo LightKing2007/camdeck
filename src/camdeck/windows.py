@@ -1,4 +1,4 @@
-"""Windows DirectShow capture, preview, and photo saving for CamDeck."""
+"""Windows DirectShow capture, preview, stabilization, and dataset collection for CamDeck."""
 
 from __future__ import annotations
 
@@ -19,6 +19,18 @@ from typing import BinaryIO
 from uuid import uuid4
 
 from camdeck import APP_NAME, __version__
+from camdeck.dataset import (
+    VALID_IMAGE_FORMATS,
+    AutoTriggerTracker,
+    PresetStore,
+    SavedPhotoRecord,
+    append_metadata_csv,
+    build_photo_path,
+    compute_motion,
+    compute_sharpness_and_luma,
+    count_label_photos,
+    sanitize_label,
+)
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 DIRECTSHOW = ("-f", "dshow")
@@ -26,6 +38,9 @@ PREFERRED_SIZE = (1600, 1200)
 PREFERRED_FPS = 30.0
 FRAME_TIMEOUT = 8
 PROCESS_CLOSE_TIMEOUT = 3.0
+STABILIZE_FRAMES = 6
+STABILIZE_MAX_WINDOW = 0.65
+OVERLAY_MODES = ("无", "中心十字", "九宫格", "1:1 方框")
 probe_details: deque[str] = deque(maxlen=10)
 
 
@@ -54,15 +69,30 @@ class Frame:
 
 @dataclass
 class PhotoJob:
+    root: Path
     folder: Path
     count: int
     interval: float
     single_path: Path | None
+    label: str
+    format_key: str
+    camera_name: str
     after_sequence: int
     next_shot: float
+    stabilize: bool = True
     saved: int = 0
     writing: Future | None = None
     stopping: bool = False
+    pending_path: Path | None = None
+    pending_sharpness: float = 0.0
+    pending_motion: float = 0.0
+    best_frame: Frame | None = None
+    best_score: float = -1.0
+    best_sharpness: float = 0.0
+    best_motion: float = 0.0
+    sample_count: int = 0
+    sample_started: float = 0.0
+    last_sampled_seq: int = 0
 
 
 def ffmpeg_command(*args: str) -> list[str]:
@@ -107,7 +137,6 @@ def parse_cameras(report: str) -> list[Camera]:
 
 def cameras() -> list[Camera]:
     probe_details.clear()
-    # The sources command returns device identifiers and names on stdout.
     report = probe("-sources", "dshow")
     found: list[Camera] = []
     for identifier, name, types in re.findall(
@@ -312,22 +341,35 @@ class VideoStream:
         return self.error or (" ".join(lines[-2:]) if unexpected_end else "")
 
 
-def save_jpeg(frame: Frame, path: Path) -> None:
+def save_image(frame: Frame, path: Path, format_key: str = "jpg95") -> None:
     from PIL import Image, ImageCms
 
+    _label, _ext, pil_format, quality = VALID_IMAGE_FORMATS.get(
+        format_key, VALID_IMAGE_FORMATS["jpg95"]
+    )
     image = Image.frombytes("RGB", frame.size, frame.rgb)
     profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
     temporary_path: Path | None = None
     try:
+        path.parent.mkdir(parents=True, exist_ok=True)
         with NamedTemporaryFile(
             dir=path.parent, prefix=".photo-", suffix=".tmp", delete=False
         ) as temporary:
             temporary_path = Path(temporary.name)
-            image.save(temporary, format="JPEG", quality=93, icc_profile=profile)
+            if pil_format == "PNG":
+                image.save(temporary, format="PNG", icc_profile=profile, compress_level=4)
+            else:
+                image.save(
+                    temporary, format="JPEG", quality=quality, subsampling=0, icc_profile=profile
+                )
         os.replace(temporary_path, path)
     finally:
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)
+
+
+def save_jpeg(frame: Frame, path: Path) -> None:
+    save_image(frame, path, "jpg95")
 
 
 def stamp() -> str:
@@ -374,10 +416,13 @@ class CameraWindow:
         from tkinter import ttk
 
         self.root = root
-        root.title(APP_NAME)
-        root.geometry("1000x680")
-        root.minsize(710, 450)
+        root.title(f"{APP_NAME} {__version__}")
+        root.geometry("1220x740")
+        root.minsize(920, 560)
         root.protocol("WM_DELETE_WINDOW", self.close)
+
+        self.store = PresetStore()
+        self.saved_config = self.store.load_config()
         self.worker = ThreadPoolExecutor(max_workers=1)
         self.pending = None
         self.stream: VideoStream | None = None
@@ -386,63 +431,206 @@ class CameraWindow:
         self.rate_start: tuple[int, float] | None = None
         self.measured_fps = "正在测量"
         self.preview_image = None
+        self.preview_draw_rect: tuple[float, float, float, float] | None = None
+        self.flash_until: float = 0.0
+
+        self.prev_thumb: list[int] | None = None
+        self.sharpness: float = 0.0
+        self.peak_sharpness: float = 0.0
+        self.motion: float = 0.0
+        self.auto_tracker = AutoTriggerTracker()
+
         self.devices: list[Camera] = []
         self.formats: list[Format] = []
         self.job: PhotoJob | None = None
-        self.single_folder: Path | None = None
-        self.last_folder: Path | None = None
+        self.history: list[SavedPhotoRecord] = []
+
+        saved_folder = self.saved_config.get("single_folder", "")
+        self.single_folder: Path | None = Path(saved_folder) if saved_folder and Path(saved_folder).is_dir() else None
+        self.last_folder: Path | None = self.single_folder
+
         self.status = tk.StringVar()
+        self.focus_status = tk.StringVar(value="清晰度 --（峰值 --）· 抖动 --")
         self.photo_status = tk.StringVar()
+        self.label_var = tk.StringVar(value=str(self.saved_config.get("label", "")))
+        self.label_count_var = tk.StringVar(value="未选择保存目录")
+        self.stabilize_var = tk.BooleanVar(value=bool(self.saved_config.get("stabilize", True)))
+        self.auto_trigger_var = tk.BooleanVar(value=False)
+        self.delay_var = tk.StringVar(value=str(self.saved_config.get("delay", "0")))
+        self.format_var = tk.StringVar(value=self._format_label(self.saved_config.get("format_key", "jpg95")))
+        self.overlay_var = tk.StringVar(value=str(self.saved_config.get("overlay", "中心十字")))
+        self.preset_var = tk.StringVar()
 
-        body = ttk.Frame(root, padding=12)
+        body = ttk.Frame(root, padding=10)
         body.pack(fill="both", expand=True)
+
+        # Top toolbar
         toolbar = ttk.Frame(body)
-        toolbar.pack(fill="x")
-        self.device_menu = self.menu(toolbar, "摄像头", 25, self.load_modes)
-        self.size_menu = self.menu(toolbar, "采集分辨率", 12, self.update_rates)
-        self.rate_menu = self.menu(toolbar, "帧率", 8, self.start_preview)
+        toolbar.pack(fill="x", pady=(0, 8))
+        self.device_menu = self.menu(toolbar, "摄像头", 24, self.load_modes)
+        self.size_menu = self.menu(toolbar, "分辨率", 11, self.update_rates)
+        self.rate_menu = self.menu(toolbar, "帧率", 7, self.start_preview)
         self.refresh_button = ttk.Button(toolbar, text="刷新设备", command=self.refresh)
-        self.refresh_button.pack(side="left", padx=4)
+        self.refresh_button.pack(side="left", padx=(0, 10))
 
-        self.preview = tk.Canvas(body, background="#161616", highlightthickness=0)
-        self.preview.pack(fill="both", expand=True, pady=(8, 4))
+        ttk.Label(toolbar, text="辅助线").pack(side="left", padx=(0, 4))
+        self.overlay_menu = ttk.Combobox(
+            toolbar, width=9, state="readonly", textvariable=self.overlay_var, values=OVERLAY_MODES
+        )
+        self.overlay_menu.pack(side="left", padx=(0, 8))
+        self.overlay_menu.bind("<<ComboboxSelected>>", lambda _e: self.redraw_guides())
+
+        ttk.Button(toolbar, text="重置峰值", command=self.reset_peak).pack(side="left", padx=2)
+        ttk.Button(toolbar, text="复制诊断", command=self.copy_diagnostics).pack(side="right")
+
+        # Main split: left preview + right control sidebar
+        main = ttk.Frame(body)
+        main.pack(fill="both", expand=True)
+
+        left = ttk.Frame(main)
+        left.pack(side="left", fill="both", expand=True, padx=(0, 10))
+        self.preview = tk.Canvas(left, background="#161616", highlightthickness=2, highlightbackground="#333333")
+        self.preview.pack(fill="both", expand=True)
         self.preview_item = self.preview.create_image(0, 0)
-        ttk.Label(body, textvariable=self.status, wraplength=680).pack(anchor="w", pady=(0, 5))
 
-        single_row = ttk.Frame(body)
-        single_row.pack(fill="x", pady=3)
-        self.single_button = ttk.Button(single_row, text="拍一张", command=self.take_single)
-        self.single_button.pack(side="left", padx=(0, 5))
-        self.folder_button = ttk.Button(
-            single_row, text="设置单张保存位置…", command=self.choose_single_folder
-        )
-        self.folder_button.pack(side="left", padx=5)
-        self.settings_button = ttk.Button(single_row, text="摄像头属性…", command=self.show_settings)
-        self.settings_button.pack(side="left", padx=5)
-        self.open_folder_button = ttk.Button(
-            single_row, text="打开照片文件夹", command=self.open_folder
-        )
-        self.open_folder_button.pack(side="left", padx=5)
+        status_bar = ttk.Frame(left)
+        status_bar.pack(fill="x", pady=(6, 0))
+        ttk.Label(status_bar, textvariable=self.status).pack(side="left")
+        ttk.Label(status_bar, textvariable=self.focus_status, foreground="#0b6bcb").pack(side="right")
 
-        batch_row = ttk.Frame(body)
-        batch_row.pack(fill="x", pady=3)
-        self.count = self.entry(batch_row, "张数", "10")
-        self.interval = self.entry(batch_row, "间隔（秒）", "1")
-        self.batch_button = ttk.Button(batch_row, text="批量拍照…", command=self.take_batch)
-        self.batch_button.pack(side="left", padx=5)
-        ttk.Button(batch_row, text="复制诊断", command=self.copy_diagnostics).pack(
-            side="left", padx=5
+        # Right sidebar
+        sidebar = ttk.Frame(main, width=300)
+        sidebar.pack(side="right", fill="y")
+        sidebar.pack_propagate(False)
+
+        # Dataset & capture section
+        ds_frame = ttk.LabelFrame(sidebar, text="中药饮片数据集采集", padding=8)
+        ds_frame.pack(fill="x", pady=(0, 8))
+
+        folder_row = ttk.Frame(ds_frame)
+        folder_row.pack(fill="x", pady=(0, 6))
+        self.folder_button = ttk.Button(folder_row, text="选择数据集目录…", command=self.choose_single_folder)
+        self.folder_button.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self.open_folder_button = ttk.Button(folder_row, text="打开目录", command=self.open_folder)
+        self.open_folder_button.pack(side="right")
+
+        label_row = ttk.Frame(ds_frame)
+        label_row.pack(fill="x", pady=(0, 4))
+        ttk.Label(label_row, text="饮片类别").pack(side="left", padx=(0, 6))
+        self.label_entry = ttk.Entry(label_row, textvariable=self.label_var)
+        self.label_entry.pack(side="left", fill="x", expand=True)
+        self.label_var.trace_add("write", lambda *_args: self.update_label_count())
+        ttk.Label(ds_frame, textvariable=self.label_count_var, foreground="#555555").pack(anchor="w", pady=(0, 6))
+
+        fmt_row = ttk.Frame(ds_frame)
+        fmt_row.pack(fill="x", pady=(0, 6))
+        ttk.Label(fmt_row, text="图像格式").pack(side="left", padx=(0, 6))
+        self.format_menu = ttk.Combobox(
+            fmt_row,
+            width=12,
+            state="readonly",
+            textvariable=self.format_var,
+            values=[v[0] for v in VALID_IMAGE_FORMATS.values()],
         )
-        ttk.Label(body, textvariable=self.photo_status, wraplength=680).pack(anchor="w")
+        self.format_menu.pack(side="left", fill="x", expand=True)
+
+        delay_row = ttk.Frame(ds_frame)
+        delay_row.pack(fill="x", pady=(0, 6))
+        ttk.Label(delay_row, text="延迟快门(秒)").pack(side="left", padx=(0, 6))
+        self.delay_menu = ttk.Combobox(
+            delay_row, width=6, state="readonly", textvariable=self.delay_var, values=("0", "1", "2", "3")
+        )
+        self.delay_menu.pack(side="left")
+
+        self.stabilize_check = ttk.Checkbutton(
+            ds_frame, text="软件防抖优选（自动挑最清晰帧）", variable=self.stabilize_var
+        )
+        self.stabilize_check.pack(anchor="w", pady=2)
+
+        self.auto_trigger_check = ttk.Checkbutton(
+            ds_frame,
+            text="静止自动拍（摆料抽手稳定后触发）",
+            variable=self.auto_trigger_var,
+            command=self.on_auto_trigger_toggle,
+        )
+        self.auto_trigger_check.pack(anchor="w", pady=(2, 8))
+
+        action_row = ttk.Frame(ds_frame)
+        action_row.pack(fill="x")
+        self.single_button = ttk.Button(action_row, text="拍一张 (空格)", command=self.take_single)
+        self.single_button.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self.undo_button = ttk.Button(action_row, text="撤销上一张", command=self.undo_last_photo)
+        self.undo_button.pack(side="right")
+
+        # Batch section
+        batch_frame = ttk.LabelFrame(sidebar, text="定时批量连拍", padding=8)
+        batch_frame.pack(fill="x", pady=(0, 8))
+        batch_inputs = ttk.Frame(batch_frame)
+        batch_inputs.pack(fill="x", pady=(0, 6))
+        self.count = self.entry(batch_inputs, "张数", str(self.saved_config.get("count", "10")))
+        self.interval = self.entry(batch_inputs, "间隔(秒)", str(self.saved_config.get("interval", "1")))
+        self.batch_button = ttk.Button(batch_frame, text="批量拍照…", command=self.take_batch)
+        self.batch_button.pack(fill="x")
+
+        # Hardware & Presets section
+        hw_frame = ttk.LabelFrame(sidebar, text="摄像头参数与预设", padding=8)
+        hw_frame.pack(fill="x", pady=(0, 8))
+        self.settings_button = ttk.Button(hw_frame, text="打开驱动硬件属性窗口…", command=self.show_settings)
+        self.settings_button.pack(fill="x", pady=(0, 6))
+
+        preset_row = ttk.Frame(hw_frame)
+        preset_row.pack(fill="x", pady=(0, 6))
+        self.preset_menu = ttk.Combobox(preset_row, state="readonly", textvariable=self.preset_var)
+        self.preset_menu.pack(side="left", fill="x", expand=True)
+
+        preset_btns = ttk.Frame(hw_frame)
+        preset_btns.pack(fill="x")
+        ttk.Button(preset_btns, text="保存预设…", command=self.save_preset).pack(side="left", expand=True, fill="x", padx=(0, 3))
+        ttk.Button(preset_btns, text="加载", command=self.apply_preset).pack(side="left", expand=True, fill="x", padx=3)
+        ttk.Button(preset_btns, text="删除", command=self.delete_preset).pack(side="left", expand=True, fill="x", padx=(3, 0))
+
+        ttk.Label(sidebar, textvariable=self.photo_status, wraplength=280, foreground="#222222").pack(
+            anchor="w", fill="x", pady=(4, 0)
+        )
+
+        # Keyboard shortcuts
+        root.bind("<space>", self._on_space_key)
+        root.bind("<Control-z>", self._on_undo_key)
+        root.bind("<Control-Z>", self._on_undo_key)
+
+        self.reload_presets_menu()
+        self.update_label_count()
         self.refresh()
-        root.after(50, self.tick)
+        root.after(40, self.tick)
+
+    def _format_label(self, key: str) -> str:
+        return VALID_IMAGE_FORMATS.get(key, VALID_IMAGE_FORMATS["jpg95"])[0]
+
+    def _current_format_key(self) -> str:
+        current = self.format_var.get()
+        for key, spec in VALID_IMAGE_FORMATS.items():
+            if spec[0] == current:
+                return key
+        return "jpg95"
+
+    def _is_typing(self) -> bool:
+        focus = self.root.focus_get()
+        return focus is not None and focus.winfo_class() in {"TEntry", "Entry", "Text"}
+
+    def _on_space_key(self, _event) -> None:
+        if not self._is_typing():
+            self.take_single()
+
+    def _on_undo_key(self, _event) -> None:
+        if not self._is_typing():
+            self.undo_last_photo()
 
     def menu(self, parent, label, width, action):
         from tkinter import ttk
 
         ttk.Label(parent, text=label).pack(side="left", padx=(0, 4))
         menu = ttk.Combobox(parent, width=width, state="readonly")
-        menu.pack(side="left", padx=(0, 9))
+        menu.pack(side="left", padx=(0, 8))
         menu.bind("<<ComboboxSelected>>", lambda _event: action())
         return menu
 
@@ -450,10 +638,36 @@ class CameraWindow:
         from tkinter import ttk
 
         ttk.Label(parent, text=label).pack(side="left", padx=(0, 4))
-        field = ttk.Entry(parent, width=7)
+        field = ttk.Entry(parent, width=6)
         field.insert(0, value)
-        field.pack(side="left", padx=(0, 9))
+        field.pack(side="left", padx=(0, 8))
         return field
+
+    def reset_peak(self) -> None:
+        self.peak_sharpness = self.sharpness
+
+    def on_auto_trigger_toggle(self) -> None:
+        self.auto_tracker.reset()
+        if self.auto_trigger_var.get():
+            if self.single_folder is None:
+                self.choose_single_folder()
+            if self.single_folder is None:
+                self.auto_trigger_var.set(False)
+                return
+            self.photo_status.set("静止自动拍已开启：放好饮片抽手稳定后将自动拍摄。")
+        else:
+            self.photo_status.set("静止自动拍已关闭。")
+
+    def update_label_count(self) -> None:
+        if self.single_folder is None:
+            self.label_count_var.set("未选择数据集目录")
+            return
+        label = sanitize_label(self.label_var.get())
+        total = count_label_photos(self.single_folder, label)
+        if label:
+            self.label_count_var.set(f"当前类别「{label}」已拍：{total} 张")
+        else:
+            self.label_count_var.set(f"根目录已拍：{total} 张（填写类别可自动建子文件夹）")
 
     def ready_frame(self) -> Frame | None:
         frame = self.stream.latest if self.stream and not self.stream.done.is_set() else None
@@ -464,9 +678,10 @@ class CameraWindow:
         ready = idle and self.ready_frame() is not None
         for menu in (self.device_menu, self.size_menu, self.rate_menu):
             menu.configure(state="readonly" if idle and menu["values"] else "disabled")
-        for widget in (self.refresh_button, self.folder_button, self.count, self.interval):
+        for widget in (self.refresh_button, self.folder_button, self.count, self.interval, self.label_entry):
             widget.configure(state="normal" if idle else "disabled")
         self.single_button.configure(state="normal" if ready else "disabled")
+        self.undo_button.configure(state="normal" if idle and bool(self.history) else "disabled")
         self.settings_button.configure(state="normal" if idle and self.rate_menu.get() else "disabled")
         self.open_folder_button.configure(state="normal" if self.last_folder else "disabled")
         batch = self.job is not None and self.job.single_path is None
@@ -537,7 +752,11 @@ class CameraWindow:
     def stop_preview(self) -> str:
         stream, self.stream = self.stream, None
         self.preview.itemconfigure(self.preview_item, image="")
+        self.preview.delete("guide")
         self.preview_image = None
+        self.prev_thumb = None
+        self.peak_sharpness = 0.0
+        self.auto_tracker.reset()
         return stream.close() if stream else ""
 
     def show_settings(self) -> None:
@@ -569,15 +788,47 @@ class CameraWindow:
             self.status.set(f"摄像头启动失败：{error}")
         self.update_controls()
 
+    def redraw_guides(self) -> None:
+        self.preview.delete("guide")
+        mode = self.overlay_var.get()
+        if mode == "无" or self.preview_draw_rect is None:
+            return
+        x0, y0, x1, y1 = self.preview_draw_rect
+        cx = (x0 + x1) / 2
+        cy = (y0 + y1) / 2
+        w = x1 - x0
+        h = y1 - y0
+        color = "#00e676"
+        if mode == "中心十字":
+            self.preview.create_line(cx - 28, cy, cx + 28, cy, fill=color, width=1.5, tags="guide")
+            self.preview.create_line(cx, cy - 28, cx, cy + 28, fill=color, width=1.5, tags="guide")
+            self.preview.create_oval(cx - 6, cy - 6, cx + 6, cy + 6, outline=color, width=1.5, tags="guide")
+        elif mode == "九宫格":
+            for frac in (1 / 3, 2 / 3):
+                self.preview.create_line(x0 + w * frac, y0, x0 + w * frac, y1, fill=color, dash=(4, 4), tags="guide")
+                self.preview.create_line(x0, y0 + h * frac, x1, y0 + h * frac, fill=color, dash=(4, 4), tags="guide")
+        elif mode == "1:1 方框":
+            side = min(w, h) * 0.82
+            self.preview.create_rectangle(
+                cx - side / 2, cy - side / 2, cx + side / 2, cy + side / 2,
+                outline=color, width=2, dash=(6, 4), tags="guide"
+            )
+            self.preview.create_line(cx - 12, cy, cx + 12, cy, fill=color, tags="guide")
+            self.preview.create_line(cx, cy - 12, cx, cy + 12, fill=color, tags="guide")
+
     def draw_preview(self, frame: Frame) -> None:
         from PIL import Image, ImageTk
 
         image = Image.frombytes("RGB", frame.size, frame.rgb)
-        width, height = self.preview.winfo_width(), self.preview.winfo_height()
-        image.thumbnail((max(1, width), max(1, height)), Image.Resampling.BILINEAR)
+        width, height = max(1, self.preview.winfo_width()), max(1, self.preview.winfo_height())
+        image.thumbnail((width, height), Image.Resampling.BILINEAR)
+        dw, dh = image.size
+        self.preview_draw_rect = ((width - dw) / 2, (height - dh) / 2, (width + dw) / 2, (height + dh) / 2)
         self.preview_image = ImageTk.PhotoImage(image)
         self.preview.coords(self.preview_item, width / 2, height / 2)
         self.preview.itemconfigure(self.preview_item, image=self.preview_image)
+        self.redraw_guides()
+
         if self.rate_start is None:
             self.rate_start = frame.sequence, frame.time
         start_sequence, start_time = self.rate_start
@@ -596,26 +847,48 @@ class CameraWindow:
         return Path(selected) if selected else None
 
     def choose_single_folder(self) -> None:
-        folder = self.choose_folder("选择单张照片的保存位置")
+        folder = self.choose_folder("选择数据集保存根目录")
         if folder is not None:
             self.single_folder = self.last_folder = folder
-            self.photo_status.set(f"单张保存位置：{folder}")
+            self.photo_status.set(f"数据集根目录：{folder}")
+            self.update_label_count()
+            self.save_current_config()
 
     def open_folder(self) -> None:
-        if self.last_folder:
+        target = self.last_folder
+        if target and self.single_folder and sanitize_label(self.label_var.get()):
+            sub = self.single_folder / sanitize_label(self.label_var.get())
+            if sub.is_dir():
+                target = sub
+        if target:
             try:
-                os.startfile(self.last_folder)
+                os.startfile(target)
             except OSError as error:
                 self.photo_status.set(f"无法打开照片文件夹：{error}")
 
-    def take_single(self) -> None:
-        if self.job is not None:
+    def take_single(self, auto: bool = False) -> None:
+        if self.job is not None or self.pending is not None:
             return
         if self.single_folder is None:
+            if auto:
+                return
             self.choose_single_folder()
-        if self.single_folder is not None:
-            file = self.single_folder / f"photo_{stamp()}.jpg"
-            self.start_job(self.single_folder, 1, 0, file)
+        if self.single_folder is None:
+            return
+        fmt_key = self._current_format_key()
+        ext = VALID_IMAGE_FORMATS[fmt_key][1]
+        label = sanitize_label(self.label_var.get())
+        path, _idx = build_photo_path(self.single_folder, label, ext)
+        delay = 0.0 if auto else float(self.delay_var.get() or "0")
+        self.start_job(
+            self.single_folder,
+            path.parent,
+            1,
+            0.0,
+            file=path,
+            label=label,
+            delay=delay,
+        )
 
     def take_batch(self) -> None:
         if self.job is not None:
@@ -638,25 +911,65 @@ class CameraWindow:
             if self.ready_frame() is None:
                 self.photo_status.set("请等待相机画面恢复后再拍摄。")
                 return
-            folder = parent / f"Photos-{stamp()}"
+            label = sanitize_label(self.label_var.get())
+            prefix = f"{label}-" if label else "Photos-"
+            folder = parent / f"{prefix}{stamp()}"
             try:
-                folder.mkdir()
+                folder.mkdir(parents=True, exist_ok=True)
             except OSError as error:
                 self.photo_status.set(f"无法创建保存目录：{error}")
                 return
-            self.start_job(folder, count, interval)
+            delay = float(self.delay_var.get() or "0")
+            self.start_job(parent, folder, count, interval, label=label, delay=delay)
 
     def start_job(
-        self, folder: Path, count: int, interval: float, file: Path | None = None
+        self,
+        root_dir: Path,
+        folder: Path,
+        count: int,
+        interval: float,
+        file: Path | None = None,
+        label: str = "",
+        delay: float = 0.0,
     ) -> None:
         frame = self.ready_frame()
         if frame is None:
             self.photo_status.set("请等待相机画面恢复后再拍摄。")
             return
         self.last_folder = folder
-        self.job = PhotoJob(folder, count, interval, file, frame.sequence, monotonic())
-        self.photo_status.set("正在等待画面…")
+        cam_name = self.devices[self.device_menu.current()].name if self.devices else ""
+        self.job = PhotoJob(
+            root=root_dir,
+            folder=folder,
+            count=count,
+            interval=interval,
+            single_path=file,
+            label=label,
+            format_key=self._current_format_key(),
+            camera_name=cam_name,
+            after_sequence=frame.sequence,
+            next_shot=monotonic() + delay,
+            stabilize=self.stabilize_var.get(),
+        )
+        self.photo_status.set(f"延迟 {delay:g} 秒后拍摄…" if delay > 0 else "正在采集清晰帧…")
         self.update_controls()
+
+    def undo_last_photo(self) -> None:
+        if not self.history or self.job is not None:
+            return
+        record = self.history.pop()
+        try:
+            record.path.unlink(missing_ok=True)
+            self.photo_status.set(f"已撤销并删除：{record.path.name}")
+        except OSError as error:
+            self.photo_status.set(f"删除失败：{error}")
+        self.update_label_count()
+        self.update_controls()
+
+    def _trigger_flash(self) -> None:
+        self.flash_until = monotonic() + 0.16
+        self.preview.configure(highlightbackground="#00e676")
+        self.root.bell()
 
     def update_job(self, frame: Frame | None) -> None:
         job = self.job
@@ -673,12 +986,42 @@ class CameraWindow:
                 return
             job.writing = None
             job.saved += 1
+            saved_path = job.pending_path
+            if saved_path is not None:
+                self.history.append(
+                    SavedPhotoRecord(
+                        path=saved_path,
+                        root=job.root,
+                        label=job.label,
+                        sharpness=job.pending_sharpness,
+                        motion=job.pending_motion,
+                    )
+                )
+                try:
+                    w, h = self.selected_size()
+                    append_metadata_csv(
+                        job.root,
+                        saved_path,
+                        label=job.label,
+                        width=w,
+                        height=h,
+                        image_format=job.format_key,
+                        sharpness=job.pending_sharpness,
+                        motion=job.pending_motion,
+                        camera=job.camera_name,
+                    )
+                except OSError:
+                    pass
+            self._trigger_flash()
+            self.update_label_count()
             if job.single_path:
-                self.photo_status.set(f"已保存 {job.single_path.name} · {self.size_menu.get()}")
+                self.photo_status.set(
+                    f"已保存 {job.single_path.name} · 清晰度 {job.pending_sharpness:.0f}"
+                )
             else:
                 text = "拍摄完成" if job.saved == job.count else "正在拍摄"
                 self.photo_status.set(
-                    f"{text} · {job.saved} / {job.count} 张 · {self.size_menu.get()}"
+                    f"{text} · {job.saved} / {job.count} 张 · 清晰度 {job.pending_sharpness:.0f}"
                 )
             if job.saved == job.count:
                 self.job = None
@@ -689,18 +1032,143 @@ class CameraWindow:
             return
         now = monotonic()
         if now < job.next_shot:
+            remaining = job.next_shot - now
+            if remaining >= 0.15:
+                self.photo_status.set(f"倒计时 {remaining:.1f} 秒…")
             return
         if frame is None or frame.sequence <= job.after_sequence:
             if self.stream is None or now - job.next_shot >= FRAME_TIMEOUT:
                 self.photo_status.set(f"未收到新的摄像头画面，已保存 {job.saved} 张。")
                 self.job = None
             return
-        path = job.single_path or job.folder / f"photo_{job.saved + 1:04d}.jpg"
-        job.writing = self.worker.submit(save_jpeg, frame, path)
+
+        # Software stabilization: sample up to STABILIZE_FRAMES and pick sharpest low-motion frame
+        chosen = frame
+        chosen_sharpness = self.sharpness
+        chosen_motion = self.motion
+        if job.stabilize:
+            if job.sample_count == 0:
+                job.sample_started = now
+                job.best_frame = None
+                job.best_score = -1.0
+            if frame.sequence != job.last_sampled_seq:
+                job.last_sampled_seq = frame.sequence
+                job.sample_count += 1
+                score = self.sharpness / (1.0 + self.motion * 0.5)
+                if score > job.best_score:
+                    job.best_score = score
+                    job.best_frame = frame
+                    job.best_sharpness = self.sharpness
+                    job.best_motion = self.motion
+            if job.sample_count < STABILIZE_FRAMES and (now - job.sample_started) < STABILIZE_MAX_WINDOW:
+                return
+            if job.best_frame is not None:
+                chosen = job.best_frame
+                chosen_sharpness = job.best_sharpness
+                chosen_motion = job.best_motion
+            job.sample_count = 0
+            job.best_frame = None
+
+        ext = VALID_IMAGE_FORMATS[job.format_key][1]
+        path = job.single_path or (job.folder / f"photo_{job.saved + 1:04d}{ext}")
+        job.pending_path = path
+        job.pending_sharpness = chosen_sharpness
+        job.pending_motion = chosen_motion
+        job.writing = self.worker.submit(save_image, chosen, path, job.format_key)
         job.after_sequence = frame.sequence
         job.next_shot = now + job.interval
 
+    def reload_presets_menu(self) -> None:
+        names = sorted(self.store.load_presets().keys())
+        self.preset_menu["values"] = names
+        if names and self.preset_var.get() not in names:
+            self.preset_var.set(names[0])
+        elif not names:
+            self.preset_var.set("")
+
+    def save_preset(self) -> None:
+        from tkinter import simpledialog
+
+        name = simpledialog.askstring("保存预设", "请输入预设名称（例如：白底-环形灯）：", parent=self.root)
+        if not name or not name.strip():
+            return
+        name = name.strip()
+        payload = {
+            "size": self.size_menu.get(),
+            "rate": self.rate_menu.get(),
+            "format_key": self._current_format_key(),
+            "stabilize": self.stabilize_var.get(),
+            "delay": self.delay_var.get(),
+            "overlay": self.overlay_var.get(),
+            "label": self.label_var.get(),
+            "single_folder": str(self.single_folder) if self.single_folder else "",
+        }
+        self.store.save_preset(name, payload)
+        self.preset_var.set(name)
+        self.reload_presets_menu()
+        self.photo_status.set(f"已保存预设「{name}」。")
+
+    def apply_preset(self) -> None:
+        name = self.preset_var.get()
+        if not name:
+            return
+        preset = self.store.load_presets().get(name)
+        if not preset:
+            return
+        if "format_key" in preset:
+            self.format_var.set(self._format_label(preset["format_key"]))
+        if "stabilize" in preset:
+            self.stabilize_var.set(bool(preset["stabilize"]))
+        if "delay" in preset:
+            self.delay_var.set(str(preset["delay"]))
+        if "overlay" in preset and preset["overlay"] in OVERLAY_MODES:
+            self.overlay_var.set(preset["overlay"])
+            self.redraw_guides()
+        if "label" in preset:
+            self.label_var.set(str(preset["label"]))
+        folder = preset.get("single_folder", "")
+        if folder and Path(folder).is_dir():
+            self.single_folder = self.last_folder = Path(folder)
+        if preset.get("size") in self.size_menu["values"]:
+            self.size_menu.set(preset["size"])
+            self.update_rates()
+            if preset.get("rate") in self.rate_menu["values"]:
+                self.rate_menu.set(preset["rate"])
+                self.start_preview()
+        self.update_label_count()
+        self.photo_status.set(f"已加载预设「{name}」。")
+
+    def delete_preset(self) -> None:
+        name = self.preset_var.get()
+        if not name:
+            return
+        self.store.delete_preset(name)
+        self.reload_presets_menu()
+        self.photo_status.set(f"已删除预设「{name}」。")
+
+    def save_current_config(self) -> None:
+        try:
+            self.store.save_config(
+                {
+                    "single_folder": str(self.single_folder) if self.single_folder else "",
+                    "label": self.label_var.get(),
+                    "format_key": self._current_format_key(),
+                    "stabilize": self.stabilize_var.get(),
+                    "delay": self.delay_var.get(),
+                    "overlay": self.overlay_var.get(),
+                    "count": self.count.get(),
+                    "interval": self.interval.get(),
+                }
+            )
+        except OSError:
+            pass
+
     def tick(self) -> None:
+        now = monotonic()
+        if self.flash_until and now >= self.flash_until:
+            self.flash_until = 0.0
+            self.preview.configure(highlightbackground="#333333")
+
         if self.pending:
             future, finished = self.pending
             if future.done():
@@ -709,10 +1177,25 @@ class CameraWindow:
                     finished(future.result())
                 except (OSError, RuntimeError, subprocess.SubprocessError) as error:
                     self.status.set(f"读取摄像头失败：{error}")
+
         frame = self.ready_frame()
         if frame is not None and frame.sequence != self.last_preview_sequence:
             self.last_preview_sequence = frame.sequence
+            self.sharpness, thumb = compute_sharpness_and_luma(frame.rgb, frame.size[0], frame.size[1])
+            self.motion = compute_motion(self.prev_thumb, thumb)
+            self.prev_thumb = thumb
+            if self.sharpness > self.peak_sharpness:
+                self.peak_sharpness = self.sharpness
+            state_tag = ""
+            if self.auto_trigger_var.get():
+                state_tag = " · 等待放料" if self.auto_tracker.state == "IDLE" else " · 检测稳定中…"
+            self.focus_status.set(
+                f"清晰度 {self.sharpness:.0f}（峰值 {self.peak_sharpness:.0f}）· 抖动 {self.motion:.1f}{state_tag}"
+            )
             self.draw_preview(frame)
+            if self.auto_trigger_var.get() and self.job is None and self.pending is None:
+                if self.auto_tracker.update(self.motion, now):
+                    self.take_single(auto=True)
         elif self.stream is not None:
             if self.stream.done.is_set():
                 error = self.stop_preview()
@@ -721,16 +1204,18 @@ class CameraWindow:
                 self.status.set("未收到新的相机画面。")
             elif (
                 not self.settings_dialog
-                and monotonic() - self.stream.started >= FRAME_TIMEOUT
+                and now - self.stream.started >= FRAME_TIMEOUT
                 and not self.last_preview_sequence
             ):
                 self.stop_preview()
                 self.status.set("等待相机画面超时。请刷新设备或试用其他采集档位。")
+
         self.update_job(frame)
         self.update_controls()
-        self.root.after(50, self.tick)
+        self.root.after(40, self.tick)
 
     def close(self) -> None:
+        self.save_current_config()
         self.stop_preview()
         self.worker.shutdown(wait=False, cancel_futures=True)
         self.root.destroy()

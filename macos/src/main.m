@@ -6,11 +6,15 @@
 #import <IOKit/usb/IOUSBLib.h>
 #import <ImageIO/ImageIO.h>
 #import <math.h>
+#import <stdlib.h>
 #import <string.h>
 
 #ifndef CAMDECK_VERSION
-#define CAMDECK_VERSION "1.1.0"
+#define CAMDECK_VERSION "1.2.0"
 #endif
+
+static const NSUInteger kStabilizeFrames = 6;
+static const NSTimeInterval kStabilizeMaxWindow = 0.65;
 
 static AVCaptureDeviceType external_camera_type(void) {
     if (@available(macOS 14.0, *)) {
@@ -81,9 +85,14 @@ static AVCaptureDeviceFormat *select_format(AVCaptureDevice *device, NSString *s
     return best;
 }
 
+// ============================================================================
+// UVC 1.x Hardware Control (IOKit)
+// ============================================================================
+
 typedef enum { CameraTerminal = 2, ProcessingUnit = 5 } UnitType;
 
 typedef struct {
+    const char *key;
     const char *label;
     UnitType type;
     uint8_t bit, selector, length;
@@ -91,20 +100,19 @@ typedef struct {
     double scale;
 } UVCSpec;
 
-// UVC 1.x VideoControl selectors and descriptor bitmap indexes.
 static const UVCSpec specs[] = {
-    {"曝光模式", CameraTerminal, 1, 0x02, 1, NO, 1},
-    {"曝光时间（ms）", CameraTerminal, 3, 0x04, 4, NO, 0.1},
-    {"增益", ProcessingUnit, 9, 0x04, 2, NO, 1},
-    {"亮度", ProcessingUnit, 0, 0x02, 2, YES, 1},
-    {"对比度", ProcessingUnit, 1, 0x03, 2, NO, 1},
-    {"饱和度", ProcessingUnit, 3, 0x07, 2, NO, 1},
-    {"锐度", ProcessingUnit, 4, 0x08, 2, NO, 1},
-    {"伽马", ProcessingUnit, 5, 0x09, 2, NO, 1},
-    {"白平衡模式", ProcessingUnit, 12, 0x0b, 1, NO, 1},
-    {"色温（K）", ProcessingUnit, 6, 0x0a, 2, NO, 1},
-    {"对焦模式", CameraTerminal, 17, 0x08, 1, NO, 1},
-    {"焦点位置", CameraTerminal, 5, 0x06, 2, NO, 1},
+    {"exposure_mode", "曝光模式", CameraTerminal, 1, 0x02, 1, NO, 1},
+    {"exposure_ms", "曝光时间（ms）", CameraTerminal, 3, 0x04, 4, NO, 0.1},
+    {"gain", "增益", ProcessingUnit, 9, 0x04, 2, NO, 1},
+    {"brightness", "亮度", ProcessingUnit, 0, 0x02, 2, YES, 1},
+    {"contrast", "对比度", ProcessingUnit, 1, 0x03, 2, NO, 1},
+    {"saturation", "饱和度", ProcessingUnit, 3, 0x07, 2, NO, 1},
+    {"sharpness", "锐度", ProcessingUnit, 4, 0x08, 2, NO, 1},
+    {"gamma", "伽马", ProcessingUnit, 5, 0x09, 2, NO, 1},
+    {"wb_mode", "白平衡模式", ProcessingUnit, 12, 0x0b, 1, NO, 1},
+    {"color_temp_k", "色温（K）", ProcessingUnit, 6, 0x0a, 2, NO, 1},
+    {"focus_mode", "对焦模式", CameraTerminal, 17, 0x08, 1, NO, 1},
+    {"focus_pos", "焦点位置", CameraTerminal, 5, 0x06, 2, NO, 1},
 };
 
 typedef struct {
@@ -114,8 +122,8 @@ typedef struct {
 
 @interface CameraControl : NSObject
 @property UVCAddress address;
-@property int64_t current, minimum, maximum, step;
-@property BOOL writable;
+@property int64_t current, minimum, maximum, step, defaultValue;
+@property BOOL writable, hasDefault;
 @property NSDictionary<NSNumber *, NSString *> *choices;
 @end
 @implementation CameraControl
@@ -128,7 +136,8 @@ enum {
     GetMinimum = 0x82,
     GetMaximum = 0x83,
     GetResolution = 0x84,
-    GetInfo = 0x86
+    GetInfo = 0x86,
+    GetDefault = 0x87
 };
 
 static USBDevice open_usb(AVCaptureDevice *device) {
@@ -235,7 +244,7 @@ static NSDictionary<NSNumber *, NSString *> *control_choices(USBDevice usb, UVCA
 }
 
 static CameraControl *read_control(USBDevice usb, UVCAddress address) {
-    int64_t info = 0, current = 0, minimum = 0, maximum = 0, step = 1;
+    int64_t info = 0, current = 0, minimum = 0, maximum = 0, step = 1, defVal = 0;
     if (!transfer(usb, address, GetInfo, &info) || !(info & 1) ||
         !transfer(usb, address, GetCurrent, &current)) {
         return nil;
@@ -245,6 +254,8 @@ static CameraControl *read_control(USBDevice usb, UVCAddress address) {
     control.current = current;
     control.choices = control_choices(usb, address, current);
     control.writable = (info & 2) && !(info & 4);
+    control.hasDefault = transfer(usb, address, GetDefault, &defVal);
+    control.defaultValue = defVal;
     if (!control.choices) {
         if (!transfer(usb, address, GetMinimum, &minimum) ||
             !transfer(usb, address, GetMaximum, &maximum) || maximum < minimum) {
@@ -327,7 +338,7 @@ static NSString *write_control(AVCaptureDevice *device, CameraControl *control, 
     CameraControl *current = read_control(usb, control.address);
     NSString *error = nil;
     if (!current.writable) {
-        error = @"设备当前禁止写入。请检查对应的自动模式。";
+        error = @"设备当前禁止写入。请先切换对应模式为「手动」。";
     } else if (current.choices ? !current.choices[@(value)]
                                : value < current.minimum || value > current.maximum ||
                                      (value - current.minimum) % current.step != 0) {
@@ -345,6 +356,218 @@ static NSString *write_control(AVCaptureDevice *device, CameraControl *control, 
     close_usb(usb);
     return error;
 }
+
+static void apply_control_map(AVCaptureDevice *device, NSDictionary<NSString *, NSNumber *> *map) {
+    NSArray<CameraControl *> *controls = read_controls(device);
+    if (!controls.count) return;
+    USBDevice usb = open_usb(device);
+    if (!usb) return;
+    // Pass 1: apply mode switches (length == 1) first so dependent numeric controls unlock.
+    for (int pass = 0; pass < 2; pass++) {
+        for (CameraControl *control in controls) {
+            BOOL isMode = (control.address.spec->length == 1);
+            if ((pass == 0 && !isMode) || (pass == 1 && isMode)) continue;
+            NSString *key = @(control.address.spec->key);
+            NSNumber *wanted = map[key];
+            if (!wanted) continue;
+            int64_t v = wanted.longLongValue;
+            transfer(usb, control.address, SetCurrent, &v);
+        }
+    }
+    close_usb(usb);
+}
+
+static void reset_controls_to_default(AVCaptureDevice *device) {
+    NSArray<CameraControl *> *controls = read_controls(device);
+    if (!controls.count) return;
+    USBDevice usb = open_usb(device);
+    if (!usb) return;
+    // Apply numeric defaults first while manual, or mode defaults second.
+    for (int pass = 0; pass < 2; pass++) {
+        for (CameraControl *control in controls) {
+            if (!control.hasDefault) continue;
+            BOOL isMode = (control.address.spec->length == 1);
+            if ((pass == 0 && isMode) || (pass == 1 && !isMode)) continue;
+            int64_t v = control.defaultValue;
+            transfer(usb, control.address, SetCurrent, &v);
+        }
+    }
+    close_usb(usb);
+}
+
+// ============================================================================
+// Sharpness & Inter-Frame Motion Analyzer (Direct CVPixelBuffer Luma Access)
+// ============================================================================
+
+@interface FrameMetrics : NSObject
+@property double sharpness;
+@property double motion;
+@end
+@implementation FrameMetrics
+@end
+
+@interface FrameAnalyzer : NSObject {
+    uint8_t _prevThumb[24 * 18];
+    BOOL _hasPrev;
+}
+- (FrameMetrics *)analyze:(CMSampleBufferRef)sample;
+- (void)reset;
+@end
+
+@implementation FrameAnalyzer
+- (void)reset {
+    _hasPrev = NO;
+}
+
+static inline uint8_t sample_luma(const uint8_t *base, size_t bpr, OSType fmt, size_t x, size_t y) {
+    if (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+        fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+        return base[y * bpr + x];
+    }
+    if (fmt == kCVPixelFormatType_422YpCbCr8) {  // 2vuy: U Y0 V Y1
+        return base[y * bpr + x * 2 + 1];
+    }
+    if (fmt == kCVPixelFormatType_422YpCbCr8_yuvs) {  // yuvs: Y0 U Y1 V
+        return base[y * bpr + x * 2];
+    }
+    if (fmt == kCVPixelFormatType_32BGRA) {
+        const uint8_t *p = base + y * bpr + x * 4;
+        return (uint8_t)((p[2] * 77 + p[1] * 150 + p[0] * 29) >> 8);
+    }
+    return base[y * bpr + x];
+}
+
+- (FrameMetrics *)analyze:(CMSampleBufferRef)sample {
+    FrameMetrics *m = [FrameMetrics new];
+    CVImageBufferRef pixels = sample ? CMSampleBufferGetImageBuffer(sample) : NULL;
+    if (!pixels) return m;
+
+    if (CVPixelBufferLockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+        return m;
+    }
+
+    size_t width = CVPixelBufferGetWidth(pixels);
+    size_t height = CVPixelBufferGetHeight(pixels);
+    OSType fmt = CVPixelBufferGetPixelFormatType(pixels);
+    BOOL planar = CVPixelBufferIsPlanar(pixels);
+    const uint8_t *base = planar ? (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pixels, 0)
+                                 : (const uint8_t *)CVPixelBufferGetBaseAddress(pixels);
+    size_t bpr = planar ? CVPixelBufferGetBytesPerRowOfPlane(pixels, 0)
+                        : CVPixelBufferGetBytesPerRow(pixels);
+
+    if (base && width >= 16 && height >= 16) {
+        // 1. Center 60% ROI sharpness (64x48 strided grid)
+        size_t x0 = width / 5, x1 = width - x0;
+        size_t y0 = height / 5, y1 = height - y0;
+        size_t sx = MAX((size_t)1, (x1 - x0) / 64);
+        size_t sy = MAX((size_t)1, (y1 - y0) / 48);
+        size_t gw = (x1 - x0 + sx - 1) / sx;
+        size_t gh = (y1 - y0 + sy - 1) / sy;
+
+        if (gw >= 3 && gh >= 3 && gw <= 80 && gh <= 64) {
+            uint8_t grid[80 * 64];
+            for (size_t r = 0; r < gh; r++) {
+                size_t y = y0 + r * sy;
+                if (y >= height) y = height - 1;
+                for (size_t c = 0; c < gw; c++) {
+                    size_t x = x0 + c * sx;
+                    if (x >= width) x = width - 1;
+                    grid[r * gw + c] = sample_luma(base, bpr, fmt, x, y);
+                }
+            }
+            double sum = 0.0, sqSum = 0.0;
+            size_t count = (gh - 2) * (gw - 2);
+            for (size_t r = 1; r < gh - 1; r++) {
+                size_t row = r * gw;
+                for (size_t c = 1; c < gw - 1; c++) {
+                    size_t p = row + c;
+                    int lap = (int)grid[p - gw] + (int)grid[p + gw] + (int)grid[p - 1] +
+                              (int)grid[p + 1] - ((int)grid[p] << 2);
+                    sum += lap;
+                    sqSum += (double)lap * lap;
+                }
+            }
+            double mean = sum / (double)count;
+            double var = (sqSum / (double)count) - mean * mean;
+            m.sharpness = var > 0.0 ? var : 0.0;
+        }
+
+        // 2. 24x18 full-frame thumbnail for inter-frame motion
+        uint8_t curr[24 * 18];
+        int diffSum = 0;
+        for (size_t ty = 0; ty < 18; ty++) {
+            size_t y = (ty * height) / 18;
+            for (size_t tx = 0; tx < 24; tx++) {
+                size_t x = (tx * width) / 24;
+                size_t idx = ty * 24 + tx;
+                curr[idx] = sample_luma(base, bpr, fmt, x, y);
+                if (_hasPrev) diffSum += abs((int)curr[idx] - (int)_prevThumb[idx]);
+            }
+        }
+        if (_hasPrev) {
+            m.motion = (double)diffSum / (24.0 * 18.0);
+        }
+        memcpy(_prevThumb, curr, sizeof(_prevThumb));
+        _hasPrev = YES;
+    }
+
+    CVPixelBufferUnlockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly);
+    return m;
+}
+@end
+
+// ============================================================================
+// Auto-Trigger State Machine (Hands-Free Herb Capture)
+// ============================================================================
+
+@interface AutoTrigger : NSObject
+@property BOOL moving;
+@property NSTimeInterval stableSince;
+@property NSTimeInterval lastTrigger;
+- (void)reset;
+- (BOOL)updateWithMotion:(double)motion now:(NSTimeInterval)now;
+@end
+
+@implementation AutoTrigger
+- (instancetype)init {
+    self = [super init];
+    if (self) _lastTrigger = -1e9;
+    return self;
+}
+- (void)reset {
+    self.moving = NO;
+    self.stableSince = 0;
+}
+- (BOOL)updateWithMotion:(double)motion now:(NSTimeInterval)now {
+    if (now - self.lastTrigger < 1.2) return NO;
+    if (!self.moving) {
+        if (motion >= 6.0) {
+            self.moving = YES;
+            self.stableSince = 0;
+        }
+        return NO;
+    }
+    if (motion > 2.0) {
+        self.stableSince = 0;
+        return NO;
+    }
+    if (self.stableSince == 0) {
+        self.stableSince = now;
+        return NO;
+    }
+    if (now - self.stableSince >= 0.65) {
+        self.moving = NO;
+        self.stableSince = 0;
+        self.lastTrigger = now;
+        return YES;
+    }
+    return NO;
+}
+@end
+
+// ============================================================================
+// Frame Monitor & CoreMediaIO Stream
+// ============================================================================
 
 @interface FrameMonitor : NSObject
 @property(copy) void (^report)(int width, int height, double fps);
@@ -489,8 +712,20 @@ static BOOL same_dimensions(CMVideoDimensions left, CMVideoDimensions right) {
     return left.width == right.width && left.height == right.height;
 }
 
+typedef enum { ImageFormatJPG95 = 0, ImageFormatJPG98 = 1, ImageFormatPNG = 2 } ImageFormat;
+
+static NSString *format_extension(ImageFormat fmt) {
+    return fmt == ImageFormatPNG ? @"png" : @"jpg";
+}
+
+static NSString *format_key(ImageFormat fmt) {
+    if (fmt == ImageFormatJPG98) return @"jpg98";
+    if (fmt == ImageFormatPNG) return @"png";
+    return @"jpg95";
+}
+
 static NSString *save_photo(CMSampleBufferRef sample, CIContext *context, CMVideoDimensions capture,
-                            NSURL *file) {
+                            NSURL *file, ImageFormat format) {
     CVImageBufferRef pixels = CMSampleBufferGetImageBuffer(sample);
     if (!pixels || !same_dimensions(capture, (CMVideoDimensions){(int)CVPixelBufferGetWidth(pixels),
                                                                  (int)CVPixelBufferGetHeight(pixels)})) {
@@ -498,29 +733,32 @@ static NSString *save_photo(CMSampleBufferRef sample, CIContext *context, CMVide
     }
     CIImage *image = [CIImage imageWithCVPixelBuffer:pixels];
     CGColorSpaceRef sRGB = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    CGImageRef jpegImage =
+    CGImageRef cgImage =
         [context createCGImage:image fromRect:image.extent format:kCIFormatRGBA8 colorSpace:sRGB];
     CGColorSpaceRelease(sRGB);
-    if (!jpegImage) return @"无法转换视频帧。";
-    if (!same_dimensions(capture, (CMVideoDimensions){(int)CGImageGetWidth(jpegImage),
-                                                      (int)CGImageGetHeight(jpegImage)})) {
-        CGImageRelease(jpegImage);
+    if (!cgImage) return @"无法转换视频帧。";
+    if (!same_dimensions(capture, (CMVideoDimensions){(int)CGImageGetWidth(cgImage),
+                                                      (int)CGImageGetHeight(cgImage)})) {
+        CGImageRelease(cgImage);
         return @"转换后的照片尺寸与采集分辨率不一致。";
     }
 
     NSMutableData *data = [NSMutableData data];
+    CFStringRef uti = (format == ImageFormatPNG) ? CFSTR("public.png") : CFSTR("public.jpeg");
     CGImageDestinationRef destination =
-        CGImageDestinationCreateWithData((__bridge CFMutableDataRef)data, CFSTR("public.jpeg"), 1, NULL);
+        CGImageDestinationCreateWithData((__bridge CFMutableDataRef)data, uti, 1, NULL);
     if (destination) {
-        NSDictionary *settings = @{
-            (__bridge NSString *)kCGImageDestinationLossyCompressionQuality : @0.93
-        };
-        CGImageDestinationAddImage(destination, jpegImage, (__bridge CFDictionaryRef)settings);
+        NSDictionary *settings = nil;
+        if (format != ImageFormatPNG) {
+            double q = (format == ImageFormatJPG98) ? 0.98 : 0.95;
+            settings = @{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality : @(q)};
+        }
+        CGImageDestinationAddImage(destination, cgImage, (__bridge CFDictionaryRef)settings);
     }
-    CGImageRelease(jpegImage);
+    CGImageRelease(cgImage);
     BOOL encoded = destination && CGImageDestinationFinalize(destination);
     if (destination) CFRelease(destination);
-    if (!encoded) return @"无法编码 JPEG。";
+    if (!encoded) return @"无法编码图像。";
 
     NSError *error = nil;
     if (![data writeToURL:file options:NSDataWritingAtomic error:&error]) {
@@ -529,65 +767,229 @@ static NSString *save_photo(CMSampleBufferRef sample, CIContext *context, CMVide
     return nil;
 }
 
-// The capture queue owns the batch state. The writer only encodes and commits one photo at a time.
-@interface PhotoBatch : NSObject
+static NSString *sanitize_label(NSString *raw) {
+    NSString *trimmed = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!trimmed.length) return @"";
+    NSCharacterSet *bad = [NSCharacterSet characterSetWithCharactersInString:@"<>:\"/\\|?*"];
+    NSArray *parts = [trimmed componentsSeparatedByCharactersInSet:bad];
+    NSString *joined = [parts componentsJoinedByString:@"_"];
+    joined = [joined stringByReplacingOccurrencesOfString:@" " withString:@"_"];
+    return [joined stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"._"]];
+}
+
+static NSUInteger count_label_photos(NSURL *root, NSString *label) {
+    if (!root) return 0;
+    NSString *clean = sanitize_label(label);
+    NSURL *target = clean.length ? [root URLByAppendingPathComponent:clean isDirectory:YES] : root;
+    NSArray<NSURL *> *items = [NSFileManager.defaultManager contentsOfDirectoryAtURL:target
+                                                          includingPropertiesForKeys:nil
+                                                                             options:NSDirectoryEnumerationSkipsHiddenFiles
+                                                                               error:nil];
+    NSUInteger count = 0;
+    for (NSURL *url in items) {
+        NSString *ext = url.pathExtension.lowercaseString;
+        if ([ext isEqualToString:@"jpg"] || [ext isEqualToString:@"jpeg"] || [ext isEqualToString:@"png"]) {
+            count++;
+        }
+    }
+    return count;
+}
+
+static NSString *csv_escape(NSString *value) {
+    NSString *s = value ?: @"";
+    if ([s containsString:@","] || [s containsString:@"\""] || [s containsString:@"\n"]) {
+        return [NSString stringWithFormat:@"\"%@\"",
+                [s stringByReplacingOccurrencesOfString:@"\"" withString:@"\"\""]];
+    }
+    return s;
+}
+
+static void append_metadata_csv(NSURL *root, NSURL *file, NSString *label, CMVideoDimensions dim,
+                                ImageFormat fmt, double sharpness, double motion, NSString *camera,
+                                NSDictionary<NSString *, NSString *> *hwSnapshot) {
+    if (!root || !file) return;
+    NSURL *csvURL = [root URLByAppendingPathComponent:@"metadata.csv" isDirectory:NO];
+    BOOL isNew = ![NSFileManager.defaultManager fileExistsAtPath:csvURL.path];
+
+    NSDateFormatter *iso = [NSDateFormatter new];
+    iso.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    iso.dateFormat = @"yyyy-MM-dd'T'HH:mm:ss";
+    NSString *ts = [iso stringFromDate:[NSDate date]];
+
+    NSString *rel = file.lastPathComponent;
+    if ([file.path hasPrefix:root.path] && file.path.length > root.path.length + 1) {
+        rel = [file.path substringFromIndex:root.path.length + 1];
+    }
+
+    NSMutableString *line = [NSMutableString string];
+    if (isNew) {
+        [line appendString:@"\xEF\xBB\xBF"
+                           @"timestamp,filename,relative_path,label,width,height,format,"
+                           @"sharpness,motion,camera,exposure_ms,gain,color_temp_k\n"];
+    }
+    [line appendFormat:@"%@,%@,%@,%@,%d,%d,%@,%.2f,%.2f,%@,%@,%@,%@\n",
+                       csv_escape(ts),
+                       csv_escape(file.lastPathComponent),
+                       csv_escape(rel),
+                       csv_escape(sanitize_label(label)),
+                       dim.width,
+                       dim.height,
+                       format_key(fmt),
+                       sharpness,
+                       motion,
+                       csv_escape(camera),
+                       csv_escape(hwSnapshot[@"exposure_ms"]),
+                       csv_escape(hwSnapshot[@"gain"]),
+                       csv_escape(hwSnapshot[@"color_temp_k"])];
+
+    NSData *bytes = [line dataUsingEncoding:NSUTF8StringEncoding];
+    if (isNew) {
+        [bytes writeToURL:csvURL atomically:YES];
+    } else {
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingToURL:csvURL error:nil];
+        if (fh) {
+            [fh seekToEndOfFile];
+            [fh writeData:bytes];
+            [fh closeFile];
+        }
+    }
+}
+
+// ============================================================================
+// PhotoBatch (with Software Stabilization Best-Frame Selection)
+// ============================================================================
+
+@interface PhotoBatch : NSObject {
+    CMSampleBufferRef _bestSample;
+}
 @property CMVideoDimensions captureSize;
 @property NSUInteger total, saved;
 @property NSTimeInterval interval, nextShot;
-@property BOOL writing, cancelling, finished;
+@property BOOL stabilize, writing, cancelling, finished;
+@property ImageFormat imageFormat;
+@property NSURL *rootDirectory;
 @property NSURL *directory;
 @property NSURL *singleFile;
+@property NSString *label;
+@property NSString *cameraName;
+@property NSDictionary<NSString *, NSString *> *hwSnapshot;
 @property dispatch_queue_t frames, writer;
 @property CIContext *context;
-@property(copy) void (^progress)(NSUInteger saved, BOOL done, NSString *message);
-- (void)processFrame:(CMSampleBufferRef)sample now:(NSTimeInterval)now;
+@property NSUInteger sampleCount;
+@property NSTimeInterval sampleStarted;
+@property double bestScore, bestSharpness, bestMotion;
+@property(copy) void (^progress)(NSUInteger saved, BOOL done, NSString *message, NSURL *savedFile,
+                                 double sharpness);
+- (void)processFrame:(CMSampleBufferRef)sample
+           sharpness:(double)sharpness
+              motion:(double)motion
+                 now:(NSTimeInterval)now;
 - (void)cancel;
 @end
 
 @implementation PhotoBatch
-- (void)finish:(NSString *)message {
+- (void)clearBestSample {
+    if (_bestSample) {
+        CFRelease(_bestSample);
+        _bestSample = NULL;
+    }
+    self.sampleCount = 0;
+    self.bestScore = -1.0;
+}
+
+- (void)dealloc {
+    [self clearBestSample];
+}
+
+- (void)finish:(NSString *)message savedFile:(NSURL *)file sharpness:(double)sharpness {
     if (self.finished) return;
     self.finished = YES;
-    if (self.progress) self.progress(self.saved, YES, message);
+    [self clearBestSample];
+    if (self.progress) self.progress(self.saved, YES, message, file, sharpness);
 }
 
 - (void)cancel {
     if (self.finished) return;
     self.cancelling = YES;
-    if (!self.writing) [self finish:@"已停止"];
+    [self clearBestSample];
+    if (!self.writing) [self finish:@"已停止" savedFile:nil sharpness:0];
 }
 
-- (void)processFrame:(CMSampleBufferRef)sample now:(NSTimeInterval)now {
+- (void)processFrame:(CMSampleBufferRef)sample
+           sharpness:(double)sharpness
+              motion:(double)motion
+                 now:(NSTimeInterval)now {
     if (self.finished || self.writing || self.cancelling || now < self.nextShot) return;
+
     CVImageBufferRef pixels = sample ? CMSampleBufferGetImageBuffer(sample) : NULL;
-    if (!pixels || !same_dimensions(self.captureSize,
-                                    (CMVideoDimensions){(int)CVPixelBufferGetWidth(pixels),
-                                                        (int)CVPixelBufferGetHeight(pixels)})) {
-        if (now - self.nextShot >= 8) [self finish:@"等待同尺寸画面超时"];
+    BOOL valid = pixels && same_dimensions(self.captureSize,
+                                           (CMVideoDimensions){(int)CVPixelBufferGetWidth(pixels),
+                                                               (int)CVPixelBufferGetHeight(pixels)});
+    if (!valid) {
+        if (now - self.nextShot >= 8) [self finish:@"等待同尺寸画面超时" savedFile:nil sharpness:0];
         return;
     }
+
+    CMSampleBufferRef chosen = sample;
+    double chosenSharpness = sharpness;
+    double chosenMotion = motion;
+
+    if (self.stabilize) {
+        if (self.sampleCount == 0) {
+            self.sampleStarted = now;
+            self.bestScore = -1.0;
+        }
+        self.sampleCount++;
+        double score = sharpness / (1.0 + motion * 0.5);
+        if (score > self.bestScore || !_bestSample) {
+            if (_bestSample) CFRelease(_bestSample);
+            _bestSample = (CMSampleBufferRef)CFRetain(sample);
+            self.bestScore = score;
+            self.bestSharpness = sharpness;
+            self.bestMotion = motion;
+        }
+        if (self.sampleCount < kStabilizeFrames &&
+            (now - self.sampleStarted) < kStabilizeMaxWindow) {
+            return;
+        }
+        chosen = _bestSample;
+        chosenSharpness = self.bestSharpness;
+        chosenMotion = self.bestMotion;
+        CFRetain(chosen);
+        [self clearBestSample];
+    } else {
+        CFRetain(chosen);
+    }
+
     self.writing = YES;
     self.nextShot = now + self.interval;
-    NSString *name = [NSString stringWithFormat:@"photo_%04lu.jpg", (unsigned long)(self.saved + 1)];
+    NSString *ext = format_extension(self.imageFormat);
+    NSString *name = [NSString stringWithFormat:@"photo_%04lu.%@", (unsigned long)(self.saved + 1), ext];
     NSURL *file = self.singleFile ?: [self.directory URLByAppendingPathComponent:name isDirectory:NO];
-    CFRetain(sample);
     dispatch_async(self.writer, ^{
         @autoreleasepool {
-            NSString *error = save_photo(sample, self.context, self.captureSize, file);
-            CFRelease(sample);
+            NSString *error = save_photo(chosen, self.context, self.captureSize, file, self.imageFormat);
+            CFRelease(chosen);
+            if (!error) {
+                append_metadata_csv(self.rootDirectory, file, self.label, self.captureSize,
+                                    self.imageFormat, chosenSharpness, chosenMotion, self.cameraName,
+                                    self.hwSnapshot);
+            }
             dispatch_async(self.frames, ^{
                 self.writing = NO;
                 if (error) {
-                    [self finish:[@"保存失败：" stringByAppendingString:error]];
+                    [self finish:[@"保存失败：" stringByAppendingString:error]
+                       savedFile:nil
+                       sharpness:0];
                     return;
                 }
                 self.saved++;
                 if (self.saved == self.total) {
-                    [self finish:@"拍摄完成"];
+                    [self finish:@"拍摄完成" savedFile:file sharpness:chosenSharpness];
                 } else if (self.cancelling) {
-                    [self finish:@"已停止"];
+                    [self finish:@"已停止" savedFile:file sharpness:chosenSharpness];
                 } else if (self.progress) {
-                    self.progress(self.saved, NO, @"正在拍摄");
+                    self.progress(self.saved, NO, @"正在拍摄", file, chosenSharpness);
                 }
             });
         }
@@ -604,17 +1006,53 @@ static NSString *photo_stamp(void) {
     return [NSString stringWithFormat:@"%@-%@", stamp, suffix];
 }
 
-static NSURL *make_photo_directory(NSURL *parent, NSError **error) {
-    NSString *name = [@"Photos-" stringByAppendingString:photo_stamp()];
+static NSURL *make_photo_directory(NSURL *parent, NSString *label, NSError **error) {
+    NSString *clean = sanitize_label(label);
+    NSString *prefix = clean.length ? [clean stringByAppendingString:@"-"] : @"Photos-";
+    NSString *name = [prefix stringByAppendingString:photo_stamp()];
     NSURL *directory = [parent URLByAppendingPathComponent:name isDirectory:YES];
     if (![NSFileManager.defaultManager createDirectoryAtURL:directory
-                                withIntermediateDirectories:NO
+                                withIntermediateDirectories:YES
                                                  attributes:nil
                                                       error:error]) {
         return nil;
     }
     return directory;
 }
+
+static NSURL *build_single_photo_url(NSURL *root, NSString *label, ImageFormat fmt, NSError **error) {
+    NSString *clean = sanitize_label(label);
+    NSString *ext = format_extension(fmt);
+    NSDateFormatter *date = [NSDateFormatter new];
+    date.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    date.dateFormat = @"yyyyMMdd-HHmmss";
+    NSString *ts = [date stringFromDate:[NSDate date]];
+
+    if (clean.length) {
+        NSURL *folder = [root URLByAppendingPathComponent:clean isDirectory:YES];
+        if (![NSFileManager.defaultManager createDirectoryAtURL:folder
+                                    withIntermediateDirectories:YES
+                                                     attributes:nil
+                                                          error:error]) {
+            return nil;
+        }
+        NSUInteger idx = count_label_photos(root, clean) + 1;
+        NSURL *candidate = [folder URLByAppendingPathComponent:
+            [NSString stringWithFormat:@"%@_%@_%04lu.%@", clean, ts, (unsigned long)idx, ext]];
+        while ([NSFileManager.defaultManager fileExistsAtPath:candidate.path]) {
+            idx++;
+            candidate = [folder URLByAppendingPathComponent:
+                [NSString stringWithFormat:@"%@_%@_%04lu.%@", clean, ts, (unsigned long)idx, ext]];
+        }
+        return candidate;
+    }
+    NSString *name = [NSString stringWithFormat:@"photo_%@.%@", photo_stamp(), ext];
+    return [root URLByAppendingPathComponent:name isDirectory:NO];
+}
+
+// ============================================================================
+// CameraStream (Zero-Polling CoreMediaIO Event-Driven Queue)
+// ============================================================================
 
 @interface CameraStream : NSObject
 @property CMIODeviceID deviceID;
@@ -684,7 +1122,6 @@ static void display_sample(AVSampleBufferDisplayLayer *preview, CMSampleBufferRe
     }
 }
 
-// Event-driven wakeup from CoreMediaIO when a new frame enters the buffer queue.
 static void buffer_queued(CMIOStreamID stream, void *token, void *context) {
     if (context) {
         dispatch_source_merge_data((__bridge dispatch_source_t)context, 1);
@@ -693,6 +1130,7 @@ static void buffer_queued(CMIOStreamID stream, void *token, void *context) {
 
 static CameraStream *start_camera(AVCaptureDevice *device, NSString *size, double fps,
                                   FrameMonitor *monitor, AVSampleBufferDisplayLayer *preview,
+                                  void (^metricsCallback)(double sharpness, double motion),
                                   NSError **error) {
     AVCaptureDeviceFormat *selected = select_format(device, size, fps);
     if (!selected) {
@@ -735,6 +1173,8 @@ static CameraStream *start_camera(AVCaptureDevice *device, NSString *size, doubl
     stream.frames = framesQueue;
     stream.frameSignal = frameSignal;
 
+    FrameAnalyzer *analyzer = [FrameAnalyzer new];
+    __block NSTimeInterval lastMetricsReport = 0;
     __weak CameraStream *weakStream = stream;
     dispatch_source_set_event_handler(frameSignal, ^{
         CMSampleBufferRef latest = NULL, sample;
@@ -743,39 +1183,162 @@ static CameraStream *start_camera(AVCaptureDevice *device, NSString *size, doubl
             if (latest) CFRelease(latest);
             latest = sample;
         }
-        PhotoBatch *batch = weakStream.batch;
-        if (batch && !batch.finished) {
-            [batch processFrame:latest now:NSProcessInfo.processInfo.systemUptime];
-        }
         if (latest) {
+            NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+            FrameMetrics *metrics = [analyzer analyze:latest];
+            PhotoBatch *batch = weakStream.batch;
+            if (batch && !batch.finished) {
+                [batch processFrame:latest sharpness:metrics.sharpness motion:metrics.motion now:now];
+            }
+            if (metricsCallback && (now - lastMetricsReport >= 0.12)) {
+                lastMetricsReport = now;
+                metricsCallback(metrics.sharpness, metrics.motion);
+            }
             display_sample(preview, latest);
             CFRelease(latest);
         }
     });
     dispatch_resume(frameSignal);
 
-    // Low-frequency watchdog (2 Hz) to enforce batch capture timeout even if frames stall.
     stream.batchWatchdog = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, framesQueue);
     dispatch_source_set_timer(stream.batchWatchdog, DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC,
                               50 * NSEC_PER_MSEC);
     dispatch_source_set_event_handler(stream.batchWatchdog, ^{
         PhotoBatch *batch = weakStream.batch;
         if (batch && !batch.finished) {
-            [batch processFrame:NULL now:NSProcessInfo.processInfo.systemUptime];
+            [batch processFrame:NULL
+                      sharpness:0
+                         motion:0
+                            now:NSProcessInfo.processInfo.systemUptime];
         }
     });
     dispatch_resume(stream.batchWatchdog);
     return stream;
 }
 
+// ============================================================================
+// Preview Overlay View (Guides & Capture Flash)
+// ============================================================================
+
+typedef enum { OverlayNone = 0, OverlayCrosshair = 1, OverlayGrid = 2, OverlaySquare = 3 } OverlayMode;
+
+@interface OverlayView : NSView
+@property OverlayMode mode;
+@property BOOL flashing;
+@end
+
+@implementation OverlayView
+- (NSView *)hitTest:(NSPoint)point {
+    return nil;
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    NSRect bounds = self.bounds;
+    if (self.flashing) {
+        [[NSColor colorWithRed:0 green:0.9 blue:0.46 alpha:0.9] setStroke];
+        NSBezierPath *border = [NSBezierPath bezierPathWithRect:NSInsetRect(bounds, 2, 2)];
+        border.lineWidth = 4.0;
+        [border stroke];
+    }
+    if (self.mode == OverlayNone) return;
+
+    NSColor *guideColor = [NSColor colorWithRed:0.0 green:0.9 blue:0.46 alpha:0.85];
+    [guideColor setStroke];
+
+    CGFloat cx = NSMidX(bounds), cy = NSMidY(bounds);
+    if (self.mode == OverlayCrosshair) {
+        NSBezierPath *p = [NSBezierPath bezierPath];
+        p.lineWidth = 1.5;
+        [p moveToPoint:NSMakePoint(cx - 28, cy)];
+        [p lineToPoint:NSMakePoint(cx + 28, cy)];
+        [p moveToPoint:NSMakePoint(cx, cy - 28)];
+        [p lineToPoint:NSMakePoint(cx, cy + 28)];
+        [p stroke];
+        NSBezierPath *circle = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - 6, cy - 6, 12, 12)];
+        circle.lineWidth = 1.5;
+        [circle stroke];
+    } else if (self.mode == OverlayGrid) {
+        NSBezierPath *p = [NSBezierPath bezierPath];
+        p.lineWidth = 1.0;
+        CGFloat dash[] = {5.0, 5.0};
+        [p setLineDash:dash count:2 phase:0];
+        for (int i = 1; i <= 2; i++) {
+            CGFloat x = NSWidth(bounds) * i / 3.0;
+            CGFloat y = NSHeight(bounds) * i / 3.0;
+            [p moveToPoint:NSMakePoint(x, 0)];
+            [p lineToPoint:NSMakePoint(x, NSHeight(bounds))];
+            [p moveToPoint:NSMakePoint(0, y)];
+            [p lineToPoint:NSMakePoint(NSWidth(bounds), y)];
+        }
+        [p stroke];
+    } else if (self.mode == OverlaySquare) {
+        CGFloat side = MIN(NSWidth(bounds), NSHeight(bounds)) * 0.82;
+        NSRect box = NSMakeRect(cx - side / 2.0, cy - side / 2.0, side, side);
+        NSBezierPath *p = [NSBezierPath bezierPathWithRect:box];
+        p.lineWidth = 2.0;
+        CGFloat dash[] = {6.0, 4.0};
+        [p setLineDash:dash count:2 phase:0];
+        [p stroke];
+        NSBezierPath *c = [NSBezierPath bezierPath];
+        c.lineWidth = 1.2;
+        [c moveToPoint:NSMakePoint(cx - 12, cy)];
+        [c lineToPoint:NSMakePoint(cx + 12, cy)];
+        [c moveToPoint:NSMakePoint(cx, cy - 12)];
+        [c lineToPoint:NSMakePoint(cx, cy + 12)];
+        [c stroke];
+    }
+}
+@end
+
+// ============================================================================
+// Presets Storage (~/Library/Application Support/CamDeck/presets.json)
+// ============================================================================
+
+static NSURL *presets_file_url(void) {
+    NSArray<NSURL *> *dirs =
+        [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory
+                                             inDomains:NSUserDomainMask];
+    NSURL *base = [dirs.firstObject URLByAppendingPathComponent:@"CamDeck" isDirectory:YES];
+    [NSFileManager.defaultManager createDirectoryAtURL:base
+                           withIntermediateDirectories:YES
+                                            attributes:nil
+                                                 error:nil];
+    return [base URLByAppendingPathComponent:@"presets.json" isDirectory:NO];
+}
+
+static NSMutableDictionary *load_presets(void) {
+    NSData *data = [NSData dataWithContentsOfURL:presets_file_url()];
+    if (!data) return [NSMutableDictionary dictionary];
+    id obj = [NSJSONSerialization JSONObjectWithData:data
+                                             options:NSJSONReadingMutableContainers
+                                               error:nil];
+    return [obj isKindOfClass:[NSMutableDictionary class]] ? obj : [NSMutableDictionary dictionary];
+}
+
+static void save_presets(NSDictionary *presets) {
+    NSData *data = [NSJSONSerialization dataWithJSONObject:presets
+                                                   options:NSJSONWritingPrettyPrinted
+                                                     error:nil];
+    if (data) [data writeToURL:presets_file_url() atomically:YES];
+}
+
+// ============================================================================
+// UI Helpers & Main Window
+// ============================================================================
+
 static NSButton *button(NSString *title, id target, SEL action) {
     return [NSButton buttonWithTitle:title target:target action:action];
+}
+
+static NSTextField *section_header(NSString *title) {
+    NSTextField *label = [NSTextField labelWithString:title];
+    label.font = [NSFont boldSystemFontOfSize:13];
+    return label;
 }
 
 static void setup_main_menu(void) {
     NSMenu *mainMenu = [NSMenu new];
 
-    // Application menu
     NSMenuItem *appItem = [NSMenuItem new];
     NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"CamDeck"];
     [appMenu addItemWithTitle:@"关于 CamDeck"
@@ -787,7 +1350,6 @@ static void setup_main_menu(void) {
     appItem.submenu = appMenu;
     [mainMenu addItem:appItem];
 
-    // Edit menu (enables Cmd+C/V/X/A/Z in text fields)
     NSMenuItem *editItem = [NSMenuItem new];
     NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"编辑"];
     [editMenu addItemWithTitle:@"撤销" action:@selector(undo:) keyEquivalent:@"z"];
@@ -799,7 +1361,6 @@ static void setup_main_menu(void) {
     editItem.submenu = editMenu;
     [mainMenu addItem:editItem];
 
-    // Window menu
     NSMenuItem *windowItem = [NSMenuItem new];
     NSMenu *windowMenu = [[NSMenu alloc] initWithTitle:@"窗口"];
     [windowMenu addItemWithTitle:@"关闭窗口" action:@selector(performClose:) keyEquivalent:@"w"];
@@ -810,17 +1371,32 @@ static void setup_main_menu(void) {
     NSApp.mainMenu = mainMenu;
 }
 
+@interface ControlRow : NSObject
+@property CameraControl *control;
+@property NSPopUpButton *popup;
+@property NSSlider *slider;
+@property NSTextField *field;
+@end
+@implementation ControlRow
+@end
+
 typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOperation;
 
-@interface CameraWindow : NSObject <NSApplicationDelegate>
+@interface CameraWindow : NSObject <NSApplicationDelegate, NSTextFieldDelegate>
 @property NSWindow *window;
 @property NSView *preview;
-@property NSTextField *status, *parameterStatus, *value;
-@property NSPopUpButton *cameraMenu, *sizeMenu, *fpsMenu, *parameterMenu, *choiceMenu;
-@property NSSlider *slider;
-@property NSButton *applyButton, *refreshButton, *reloadButton;
-@property NSButton *photoButton, *singlePhotoButton, *singleFolderButton, *openPhotosButton;
-@property NSTextField *photoCount, *photoInterval, *photoStatus;
+@property OverlayView *overlayView;
+@property NSTextField *status, *focusStatus, *parameterStatus, *photoStatus, *labelCountStatus;
+@property NSPopUpButton *cameraMenu, *sizeMenu, *fpsMenu, *overlayMenu, *formatMenu, *delayMenu;
+@property NSPopUpButton *presetMenu;
+@property NSButton *reloadButton, *resetPeakButton;
+@property NSButton *photoButton, *singlePhotoButton, *undoPhotoButton, *singleFolderButton, *openPhotosButton;
+@property NSButton *stabilizeCheck, *autoTriggerCheck;
+@property NSButton *refreshButton, *lockManualButton, *resetDefaultButton;
+@property NSTextField *labelField, *photoCount, *photoInterval;
+@property NSStackView *controlsStack;
+@property NSMutableArray<ControlRow *> *controlRows;
+@property NSMutableArray<NSURL *> *savedHistory;
 @property NSURL *lastPhotoDirectory, *singlePhotoDirectory;
 @property BOOL photoReady;
 @property PhotoOperation photoOperation;
@@ -831,83 +1407,73 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
 @property CIContext *photoContext;
 @property dispatch_queue_t cameraQueue;
 @property NSInteger generation;
+@property double peakSharpness;
+@property AutoTrigger *autoTrigger;
+@property id keyMonitor;
+@property NSTimer *sliderDebounceTimer;
+@property ControlRow *pendingSliderRow;
+@property int64_t pendingSliderValue;
 @end
 
 @implementation CameraWindow
+
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     setup_main_menu();
     self.cameraQueue = dispatch_queue_create("camdeck.configuration", DISPATCH_QUEUE_SERIAL);
     self.photoContext = [CIContext contextWithOptions:nil];
+    self.controlRows = [NSMutableArray array];
+    self.savedHistory = [NSMutableArray array];
+    self.autoTrigger = [AutoTrigger new];
+
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *savedDir = [defaults stringForKey:@"singlePhotoDirectory"];
+    if (savedDir.length && [NSFileManager.defaultManager fileExistsAtPath:savedDir]) {
+        self.singlePhotoDirectory = [NSURL fileURLWithPath:savedDir isDirectory:YES];
+        self.lastPhotoDirectory = self.singlePhotoDirectory;
+    }
+
     self.window = [[NSWindow alloc]
-        initWithContentRect:NSMakeRect(0, 0, 1000, 655)
+        initWithContentRect:NSMakeRect(0, 0, 1240, 760)
                   styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                             NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable
                     backing:NSBackingStoreBuffered
                       defer:NO];
-    self.window.title = @"CamDeck";
-    self.window.minSize = NSMakeSize(810, 540);
+    self.window.title = [NSString stringWithFormat:@"CamDeck %s", CAMDECK_VERSION];
+    self.window.minSize = NSMakeSize(960, 620);
     [self.window center];
 
+    // Top bar
     self.cameraMenu = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
     self.sizeMenu = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
     self.fpsMenu = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-    self.parameterMenu = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-    self.choiceMenu = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-    NSArray *menus = @[ self.cameraMenu, self.sizeMenu, self.fpsMenu, self.parameterMenu ];
-    SEL actions[] = {@selector(cameraChanged:), @selector(sizeChanged:), @selector(start:),
-                     @selector(showControl:)};
-    for (NSUInteger i = 0; i < menus.count; i++) {
-        [menus[i] setTarget:self];
-        [menus[i] setAction:actions[i]];
-    }
-    self.refreshButton = button(@"读取参数", self, @selector(refreshControls:));
-    self.applyButton = button(@"应用参数", self, @selector(applyControl:));
-    self.reloadButton = button(@"刷新设备", self, @selector(reloadCameras:));
-    self.photoButton = button(@"批量拍照…", self, @selector(takePhotos:));
-    self.singlePhotoButton = button(@"拍一张", self, @selector(takeSinglePhoto:));
-    self.singleFolderButton = button(@"设置单张保存位置…", self, @selector(chooseSinglePhotoDirectory:));
-    self.openPhotosButton = button(@"打开照片文件夹", self, @selector(openPhotos:));
-    self.photoCount = [NSTextField textFieldWithString:@"10"];
-    self.photoInterval = [NSTextField textFieldWithString:@"1"];
-    self.photoStatus = [NSTextField labelWithString:@""];
-    self.photoStatus.lineBreakMode = NSLineBreakByTruncatingMiddle;
-    [self.photoCount.widthAnchor constraintEqualToConstant:56].active = YES;
-    [self.photoInterval.widthAnchor constraintEqualToConstant:56].active = YES;
-    [self updatePhotoActions];
-    self.status = [NSTextField labelWithString:@"正在查找摄像头…"];
-    self.parameterStatus = [NSTextField labelWithString:@""];
-    self.parameterStatus.lineBreakMode = NSLineBreakByTruncatingTail;
-    self.value = [NSTextField textFieldWithString:@""];
-    self.value.target = self;
-    self.value.action = @selector(applyControl:);
-    [self.value.widthAnchor constraintEqualToConstant:85].active = YES;
-    self.slider = [NSSlider sliderWithValue:0
-                                   minValue:0
-                                   maxValue:1
-                                     target:self
-                                     action:@selector(sliderChanged:)];
-    [self.slider.widthAnchor constraintEqualToConstant:155].active = YES;
+    self.overlayMenu = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    [self.overlayMenu addItemsWithTitles:@[ @"无", @"中心十字", @"九宫格", @"1:1 方框" ]];
+    NSInteger savedOverlay = [defaults integerForKey:@"overlayMode"];
+    if (savedOverlay >= 0 && savedOverlay < 4) [self.overlayMenu selectItemAtIndex:savedOverlay];
+    self.overlayMenu.target = self;
+    self.overlayMenu.action = @selector(overlayChanged:);
 
-    NSStackView *top = [NSStackView stackViewWithViews:@[
+    self.cameraMenu.target = self;
+    self.cameraMenu.action = @selector(cameraChanged:);
+    self.sizeMenu.target = self;
+    self.sizeMenu.action = @selector(sizeChanged:);
+    self.fpsMenu.target = self;
+    self.fpsMenu.action = @selector(start:);
+
+    self.reloadButton = button(@"刷新设备", self, @selector(reloadCameras:));
+    self.resetPeakButton = button(@"重置峰值", self, @selector(resetPeak:));
+
+    NSStackView *topBar = [NSStackView stackViewWithViews:@[
         [NSTextField labelWithString:@"摄像头"], self.cameraMenu,
-        [NSTextField labelWithString:@"采集分辨率"], self.sizeMenu,
-        [NSTextField labelWithString:@"帧率"], self.fpsMenu, self.reloadButton
+        [NSTextField labelWithString:@"分辨率"], self.sizeMenu,
+        [NSTextField labelWithString:@"帧率"], self.fpsMenu,
+        self.reloadButton,
+        [NSTextField labelWithString:@"辅助线"], self.overlayMenu,
+        self.resetPeakButton
     ]];
-    top.spacing = 8;
-    NSStackView *settings = [NSStackView stackViewWithViews:@[
-        [NSTextField labelWithString:@"硬件参数"], self.parameterMenu, self.choiceMenu, self.slider,
-        self.value, self.applyButton, self.refreshButton
-    ]];
-    settings.spacing = 8;
-    NSStackView *single =
-        [NSStackView stackViewWithViews:@[ self.singlePhotoButton, self.singleFolderButton ]];
-    single.spacing = 8;
-    NSStackView *photos = [NSStackView stackViewWithViews:@[
-        [NSTextField labelWithString:@"张数"], self.photoCount,
-        [NSTextField labelWithString:@"间隔（秒）"], self.photoInterval, self.photoButton,
-        self.openPhotosButton
-    ]];
-    photos.spacing = 8;
+    topBar.spacing = 8;
+
+    // Preview + overlay
     self.preview = [NSView new];
     self.preview.wantsLayer = YES;
     self.preview.layer = [CALayer layer];
@@ -915,27 +1481,213 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
     self.preview.layer.masksToBounds = YES;
     [self.preview setContentHuggingPriority:NSLayoutPriorityDefaultLow
                              forOrientation:NSLayoutConstraintOrientationVertical];
+    [self.preview setContentHuggingPriority:NSLayoutPriorityDefaultLow
+                             forOrientation:NSLayoutConstraintOrientationHorizontal];
 
-    NSStackView *layout = [NSStackView stackViewWithViews:@[
-        top, self.preview, self.status, settings, self.parameterStatus, single, photos,
-        self.photoStatus
-    ]];
-    layout.orientation = NSUserInterfaceLayoutOrientationVertical;
-    layout.alignment = NSLayoutAttributeLeading;
-    layout.spacing = 10;
-    layout.edgeInsets = NSEdgeInsetsMake(12, 14, 12, 14);
-    layout.translatesAutoresizingMaskIntoConstraints = NO;
-    NSView *content = self.window.contentView;
-    [content addSubview:layout];
+    self.overlayView = [OverlayView new];
+    self.overlayView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.overlayView.mode = (OverlayMode)self.overlayMenu.indexOfSelectedItem;
+    [self.preview addSubview:self.overlayView];
     [NSLayoutConstraint activateConstraints:@[
-        [layout.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
-        [layout.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
-        [layout.topAnchor constraintEqualToAnchor:content.topAnchor],
-        [layout.bottomAnchor constraintEqualToAnchor:content.bottomAnchor],
-        [self.preview.widthAnchor constraintEqualToAnchor:layout.widthAnchor constant:-28],
-        [self.parameterStatus.widthAnchor constraintLessThanOrEqualToAnchor:self.preview.widthAnchor],
-        [self.photoStatus.widthAnchor constraintLessThanOrEqualToAnchor:self.preview.widthAnchor],
+        [self.overlayView.leadingAnchor constraintEqualToAnchor:self.preview.leadingAnchor],
+        [self.overlayView.trailingAnchor constraintEqualToAnchor:self.preview.trailingAnchor],
+        [self.overlayView.topAnchor constraintEqualToAnchor:self.preview.topAnchor],
+        [self.overlayView.bottomAnchor constraintEqualToAnchor:self.preview.bottomAnchor],
     ]];
+
+    self.status = [NSTextField labelWithString:@"正在查找摄像头…"];
+    self.focusStatus = [NSTextField labelWithString:@"清晰度 --（峰值 --）· 抖动 --"];
+    self.focusStatus.textColor = [NSColor systemBlueColor];
+
+    NSStackView *statusRow = [NSStackView stackViewWithViews:@[ self.status, self.focusStatus ]];
+    statusRow.distribution = NSStackViewDistributionEqualSpacing;
+
+    NSStackView *leftPane = [NSStackView stackViewWithViews:@[ self.preview, statusRow ]];
+    leftPane.orientation = NSUserInterfaceLayoutOrientationVertical;
+    leftPane.alignment = NSLayoutAttributeLeading;
+    leftPane.spacing = 8;
+    [NSLayoutConstraint activateConstraints:@[
+        [self.preview.widthAnchor constraintEqualToAnchor:leftPane.widthAnchor],
+        [statusRow.widthAnchor constraintEqualToAnchor:leftPane.widthAnchor],
+    ]];
+
+    // Right sidebar: Dataset + Batch + UVC Controls + Presets
+    self.singleFolderButton = button(@"选择数据集目录…", self, @selector(chooseSinglePhotoDirectory:));
+    self.openPhotosButton = button(@"打开目录", self, @selector(openPhotos:));
+    NSStackView *dirRow = [NSStackView stackViewWithViews:@[ self.singleFolderButton, self.openPhotosButton ]];
+    dirRow.spacing = 6;
+
+    self.labelField = [NSTextField textFieldWithString:[defaults stringForKey:@"datasetLabel"] ?: @""];
+    self.labelField.placeholderString = @"例如：黄芪_切片";
+    self.labelField.delegate = self;
+    NSStackView *labelRow =
+        [NSStackView stackViewWithViews:@[ [NSTextField labelWithString:@"饮片类别"], self.labelField ]];
+    labelRow.spacing = 6;
+
+    self.labelCountStatus = [NSTextField labelWithString:@""];
+    self.labelCountStatus.textColor = [NSColor secondaryLabelColor];
+    self.labelCountStatus.font = [NSFont systemFontOfSize:11.5];
+
+    self.formatMenu = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    [self.formatMenu addItemsWithTitles:@[ @"JPEG (95)", @"JPEG (98)", @"PNG 无损" ]];
+    NSInteger savedFmt = [defaults integerForKey:@"imageFormat"];
+    if (savedFmt >= 0 && savedFmt < 3) [self.formatMenu selectItemAtIndex:savedFmt];
+
+    self.delayMenu = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    [self.delayMenu addItemsWithTitles:@[ @"0 秒", @"1 秒", @"2 秒", @"3 秒" ]];
+    NSInteger savedDelay = [defaults integerForKey:@"shutterDelay"];
+    if (savedDelay >= 0 && savedDelay < 4) [self.delayMenu selectItemAtIndex:savedDelay];
+
+    NSStackView *fmtDelayRow = [NSStackView stackViewWithViews:@[
+        [NSTextField labelWithString:@"格式"], self.formatMenu,
+        [NSTextField labelWithString:@"延迟"], self.delayMenu
+    ]];
+    fmtDelayRow.spacing = 6;
+
+    self.stabilizeCheck = [NSButton checkboxWithTitle:@"软件防抖优选（自动挑最清晰帧）"
+                                               target:self
+                                               action:@selector(savePreferences:)];
+    self.stabilizeCheck.state =
+        [defaults objectForKey:@"stabilize"] ? ([defaults boolForKey:@"stabilize"] ? NSControlStateValueOn : NSControlStateValueOff)
+                                             : NSControlStateValueOn;
+
+    self.autoTriggerCheck = [NSButton checkboxWithTitle:@"静止自动拍（摆料抽手稳定后触发）"
+                                                 target:self
+                                                 action:@selector(autoTriggerToggled:)];
+    self.autoTriggerCheck.state = NSControlStateValueOff;
+
+    self.singlePhotoButton = button(@"拍一张 (空格)", self, @selector(takeSinglePhoto:));
+    self.singlePhotoButton.bezelStyle = NSBezelStyleRounded;
+    self.undoPhotoButton = button(@"撤销上一张", self, @selector(undoLastPhoto:));
+    NSStackView *captureRow =
+        [NSStackView stackViewWithViews:@[ self.singlePhotoButton, self.undoPhotoButton ]];
+    captureRow.spacing = 6;
+
+    self.photoCount = [NSTextField textFieldWithString:[defaults stringForKey:@"photoCount"] ?: @"10"];
+    self.photoInterval = [NSTextField textFieldWithString:[defaults stringForKey:@"photoInterval"] ?: @"1"];
+    [self.photoCount.widthAnchor constraintEqualToConstant:48].active = YES;
+    [self.photoInterval.widthAnchor constraintEqualToConstant:48].active = YES;
+    self.photoButton = button(@"批量拍照…", self, @selector(takePhotos:));
+    NSStackView *batchRow = [NSStackView stackViewWithViews:@[
+        [NSTextField labelWithString:@"张数"], self.photoCount,
+        [NSTextField labelWithString:@"间隔"], self.photoInterval,
+        self.photoButton
+    ]];
+    batchRow.spacing = 6;
+
+    self.photoStatus = [NSTextField labelWithString:@""];
+    self.photoStatus.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    self.photoStatus.font = [NSFont systemFontOfSize:11.5];
+
+    // Hardware Controls & Presets Section
+    self.refreshButton = button(@"读取", self, @selector(refreshControls:));
+    self.lockManualButton = button(@"锁定手动", self, @selector(lockManualMode:));
+    self.resetDefaultButton = button(@"恢复默认", self, @selector(resetDefaults:));
+    NSStackView *hwBtns = [NSStackView stackViewWithViews:@[
+        self.lockManualButton, self.resetDefaultButton, self.refreshButton
+    ]];
+    hwBtns.spacing = 6;
+
+    self.presetMenu = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    NSButton *savePresetBtn = button(@"保存预设…", self, @selector(savePreset:));
+    NSButton *applyPresetBtn = button(@"加载", self, @selector(applyPreset:));
+    NSButton *delPresetBtn = button(@"删除", self, @selector(deletePreset:));
+    NSStackView *presetRow =
+        [NSStackView stackViewWithViews:@[ self.presetMenu, applyPresetBtn, delPresetBtn ]];
+    presetRow.spacing = 4;
+
+    self.controlsStack = [NSStackView new];
+    self.controlsStack.orientation = NSUserInterfaceLayoutOrientationVertical;
+    self.controlsStack.alignment = NSLayoutAttributeLeading;
+    self.controlsStack.spacing = 6;
+    self.controlsStack.translatesAutoresizingMaskIntoConstraints = NO;
+
+    NSScrollView *controlsScroll = [NSScrollView new];
+    controlsScroll.hasVerticalScroller = YES;
+    controlsScroll.borderType = NSBezelBorder;
+    controlsScroll.drawsBackground = NO;
+    NSView *docView = [NSView new];
+    docView.translatesAutoresizingMaskIntoConstraints = NO;
+    [docView addSubview:self.controlsStack];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.controlsStack.topAnchor constraintEqualToAnchor:docView.topAnchor constant:8],
+        [self.controlsStack.leadingAnchor constraintEqualToAnchor:docView.leadingAnchor constant:8],
+        [self.controlsStack.trailingAnchor constraintEqualToAnchor:docView.trailingAnchor constant:-8],
+        [self.controlsStack.bottomAnchor constraintEqualToAnchor:docView.bottomAnchor constant:-8],
+    ]];
+    controlsScroll.documentView = docView;
+    [controlsScroll.heightAnchor constraintGreaterThanOrEqualToConstant:220].active = YES;
+    [docView.widthAnchor constraintEqualToAnchor:controlsScroll.contentView.widthAnchor].active = YES;
+
+    self.parameterStatus = [NSTextField labelWithString:@""];
+    self.parameterStatus.lineBreakMode = NSLineBreakByTruncatingTail;
+    self.parameterStatus.font = [NSFont systemFontOfSize:11.5];
+    self.parameterStatus.textColor = [NSColor secondaryLabelColor];
+
+    NSStackView *sidebar = [NSStackView stackViewWithViews:@[
+        section_header(@"中药饮片数据集采集"),
+        dirRow, labelRow, self.labelCountStatus, fmtDelayRow,
+        self.stabilizeCheck, self.autoTriggerCheck, captureRow, batchRow, self.photoStatus,
+        section_header(@"UVC 硬件参数与预设"),
+        hwBtns, presetRow, savePresetBtn, controlsScroll, self.parameterStatus
+    ]];
+    sidebar.orientation = NSUserInterfaceLayoutOrientationVertical;
+    sidebar.alignment = NSLayoutAttributeLeading;
+    sidebar.spacing = 7;
+    [sidebar.widthAnchor constraintEqualToConstant:340].active = YES;
+    [controlsScroll.widthAnchor constraintEqualToAnchor:sidebar.widthAnchor].active = YES;
+    [labelRow.widthAnchor constraintEqualToAnchor:sidebar.widthAnchor].active = YES;
+    [presetRow.widthAnchor constraintEqualToAnchor:sidebar.widthAnchor].active = YES;
+    [self.photoStatus.widthAnchor constraintLessThanOrEqualToAnchor:sidebar.widthAnchor].active = YES;
+    [self.parameterStatus.widthAnchor constraintLessThanOrEqualToAnchor:sidebar.widthAnchor].active = YES;
+
+    NSStackView *mainSplit = [NSStackView stackViewWithViews:@[ leftPane, sidebar ]];
+    mainSplit.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    mainSplit.alignment = NSLayoutAttributeTop;
+    mainSplit.spacing = 12;
+
+    NSStackView *rootLayout = [NSStackView stackViewWithViews:@[ topBar, mainSplit ]];
+    rootLayout.orientation = NSUserInterfaceLayoutOrientationVertical;
+    rootLayout.alignment = NSLayoutAttributeLeading;
+    rootLayout.spacing = 10;
+    rootLayout.edgeInsets = NSEdgeInsetsMake(12, 14, 12, 14);
+    rootLayout.translatesAutoresizingMaskIntoConstraints = NO;
+
+    NSView *content = self.window.contentView;
+    [content addSubview:rootLayout];
+    [NSLayoutConstraint activateConstraints:@[
+        [rootLayout.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
+        [rootLayout.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
+        [rootLayout.topAnchor constraintEqualToAnchor:content.topAnchor],
+        [rootLayout.bottomAnchor constraintEqualToAnchor:content.bottomAnchor],
+        [mainSplit.widthAnchor constraintEqualToAnchor:rootLayout.widthAnchor constant:-28],
+        [leftPane.heightAnchor constraintEqualToAnchor:mainSplit.heightAnchor],
+        [sidebar.heightAnchor constraintEqualToAnchor:mainSplit.heightAnchor],
+    ]];
+
+    // Keyboard shortcuts (Space to capture, Cmd+Z to undo last shot when not editing text)
+    __weak CameraWindow *weakSelf = self;
+    self.keyMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
+                                                            handler:^NSEvent *(NSEvent *event) {
+        CameraWindow *w = weakSelf;
+        if (!w) return event;
+        BOOL editingText = [w.window.firstResponder isKindOfClass:[NSTextView class]];
+        if (editingText) return event;
+        if (event.keyCode == 49 && !(event.modifierFlags & NSEventModifierFlagCommand)) {
+            [w takeSinglePhoto:nil];
+            return nil;
+        }
+        if ((event.modifierFlags & NSEventModifierFlagCommand) &&
+            [event.charactersIgnoringModifiers.lowercaseString isEqualToString:@"z"]) {
+            [w undoLastPhoto:nil];
+            return nil;
+        }
+        return event;
+    }];
+
+    [self reloadPresetsMenu];
+    [self updateLabelCount];
+    [self updatePhotoActions];
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
     [self reloadCameras:nil];
@@ -946,10 +1698,84 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
+    [self savePreferences:nil];
+    if (self.keyMonitor) [NSEvent removeMonitor:self.keyMonitor];
+    [self.sliderDebounceTimer invalidate];
     dispatch_sync(self.cameraQueue, ^{
         [self.session stop];
         self.session = nil;
     });
+}
+
+- (void)savePreferences:(id)sender {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if (self.singlePhotoDirectory) {
+        [defaults setObject:self.singlePhotoDirectory.path forKey:@"singlePhotoDirectory"];
+    }
+    [defaults setObject:self.labelField.stringValue forKey:@"datasetLabel"];
+    [defaults setInteger:self.formatMenu.indexOfSelectedItem forKey:@"imageFormat"];
+    [defaults setInteger:self.delayMenu.indexOfSelectedItem forKey:@"shutterDelay"];
+    [defaults setInteger:self.overlayMenu.indexOfSelectedItem forKey:@"overlayMode"];
+    [defaults setBool:(self.stabilizeCheck.state == NSControlStateValueOn) forKey:@"stabilize"];
+    [defaults setObject:self.photoCount.stringValue forKey:@"photoCount"];
+    [defaults setObject:self.photoInterval.stringValue forKey:@"photoInterval"];
+}
+
+- (void)controlTextDidChange:(NSNotification *)obj {
+    if (obj.object == self.labelField) [self updateLabelCount];
+}
+
+- (void)updateLabelCount {
+    if (!self.singlePhotoDirectory) {
+        self.labelCountStatus.stringValue = @"未选择数据集根目录";
+        return;
+    }
+    NSString *clean = sanitize_label(self.labelField.stringValue);
+    NSUInteger count = count_label_photos(self.singlePhotoDirectory, clean);
+    if (clean.length) {
+        self.labelCountStatus.stringValue =
+            [NSString stringWithFormat:@"当前类别「%@」已拍：%lu 张", clean, (unsigned long)count];
+    } else {
+        self.labelCountStatus.stringValue =
+            [NSString stringWithFormat:@"根目录已拍：%lu 张（填类别自动建子文件夹）", (unsigned long)count];
+    }
+}
+
+- (void)overlayChanged:(id)sender {
+    self.overlayView.mode = (OverlayMode)self.overlayMenu.indexOfSelectedItem;
+    [self.overlayView setNeedsDisplay:YES];
+    [self savePreferences:nil];
+}
+
+- (void)resetPeak:(id)sender {
+    self.peakSharpness = 0.0;
+}
+
+- (void)autoTriggerToggled:(id)sender {
+    [self.autoTrigger reset];
+    if (self.autoTriggerCheck.state == NSControlStateValueOn) {
+        if (!self.singlePhotoDirectory) {
+            [self choosePhotoDirectory:@"选择数据集保存根目录"
+                            completion:^(NSURL *directory) {
+                                [self setSinglePhotoFolder:directory];
+                            }];
+        }
+        self.photoStatus.stringValue = @"静止自动拍已开启：摆好饮片抽手稳定后自动拍照。";
+    } else {
+        self.photoStatus.stringValue = @"静止自动拍已关闭。";
+    }
+}
+
+- (void)triggerFlashFeedback {
+    self.overlayView.flashing = YES;
+    [self.overlayView setNeedsDisplay:YES];
+    NSBeep();
+    __weak CameraWindow *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+                       weakSelf.overlayView.flashing = NO;
+                       [weakSelf.overlayView setNeedsDisplay:YES];
+                   });
 }
 
 - (BOOL)canTakePhoto {
@@ -960,9 +1786,10 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
     BOOL editable = self.photoOperation == PhotoIdle;
     self.cameraMenu.enabled = self.sizeMenu.enabled = self.fpsMenu.enabled =
         self.reloadButton.enabled = editable;
-    self.photoCount.enabled = self.photoInterval.enabled = editable;
+    self.photoCount.enabled = self.photoInterval.enabled = self.labelField.enabled = editable;
     self.singleFolderButton.enabled = editable;
     self.singlePhotoButton.enabled = [self canTakePhoto];
+    self.undoPhotoButton.enabled = editable && self.savedHistory.count > 0;
     self.photoButton.enabled =
         self.singlePhotoButton.enabled || self.photoOperation == PhotoMultiple;
     self.photoButton.title =
@@ -973,7 +1800,15 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
 }
 
 - (void)openPhotos:(id)sender {
-    if (self.lastPhotoDirectory) [NSWorkspace.sharedWorkspace openURL:self.lastPhotoDirectory];
+    NSURL *target = self.lastPhotoDirectory;
+    if (self.singlePhotoDirectory) {
+        NSString *clean = sanitize_label(self.labelField.stringValue);
+        if (clean.length) {
+            NSURL *sub = [self.singlePhotoDirectory URLByAppendingPathComponent:clean isDirectory:YES];
+            if ([NSFileManager.defaultManager fileExistsAtPath:sub.path]) target = sub;
+        }
+    }
+    if (target) [NSWorkspace.sharedWorkspace openURL:target];
 }
 
 - (void)choosePhotoDirectory:(NSString *)message completion:(void (^)(NSURL *))completion {
@@ -993,28 +1828,60 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
     self.singlePhotoDirectory = directory;
     self.lastPhotoDirectory = directory;
     self.singleFolderButton.toolTip = directory.path;
-    self.photoStatus.stringValue = [@"单张保存位置：" stringByAppendingString:directory.path];
+    self.photoStatus.stringValue = [@"数据集根目录：" stringByAppendingString:directory.path];
+    [self savePreferences:nil];
+    [self updateLabelCount];
     [self updatePhotoActions];
 }
 
 - (void)chooseSinglePhotoDirectory:(id)sender {
-    [self choosePhotoDirectory:@"选择单张照片的保存位置"
+    [self choosePhotoDirectory:@"选择数据集保存根目录"
                     completion:^(NSURL *directory) {
                         [self setSinglePhotoFolder:directory];
                     }];
 }
 
+- (NSDictionary<NSString *, NSString *> *)currentHardwareSnapshot {
+    NSMutableDictionary<NSString *, NSString *> *snap = [NSMutableDictionary dictionary];
+    for (CameraControl *c in self.controls) {
+        snap[@(c.address.spec->key)] = control_value(c, c.current);
+    }
+    return snap;
+}
+
 - (void)takeSinglePhoto:(id)sender {
+    [self takeSinglePhotoWithAuto:NO];
+}
+
+- (void)takeSinglePhotoWithAuto:(BOOL)isAuto {
     if (![self canTakePhoto]) return;
     if (self.singlePhotoDirectory) {
-        [self capturePhotosIn:self.singlePhotoDirectory count:1 interval:0 single:YES];
+        NSTimeInterval delay = isAuto ? 0 : (NSTimeInterval)self.delayMenu.indexOfSelectedItem;
+        [self capturePhotosIn:self.singlePhotoDirectory count:1 interval:0 delay:delay single:YES];
         return;
     }
-    [self choosePhotoDirectory:@"选择单张照片的保存位置"
+    if (isAuto) return;
+    [self choosePhotoDirectory:@"选择数据集保存根目录"
                     completion:^(NSURL *directory) {
                         [self setSinglePhotoFolder:directory];
-                        [self capturePhotosIn:directory count:1 interval:0 single:YES];
+                        NSTimeInterval delay = (NSTimeInterval)self.delayMenu.indexOfSelectedItem;
+                        [self capturePhotosIn:directory count:1 interval:0 delay:delay single:YES];
                     }];
+}
+
+- (void)undoLastPhoto:(id)sender {
+    if (self.photoOperation != PhotoIdle || !self.savedHistory.count) return;
+    NSURL *last = self.savedHistory.lastObject;
+    [self.savedHistory removeLastObject];
+    NSError *error = nil;
+    if ([NSFileManager.defaultManager removeItemAtURL:last error:&error]) {
+        self.photoStatus.stringValue = [@"已撤销并删除：" stringByAppendingString:last.lastPathComponent];
+    } else {
+        self.photoStatus.stringValue =
+            [@"删除失败：" stringByAppendingString:error.localizedDescription ?: @"未知错误"];
+    }
+    [self updateLabelCount];
+    [self updatePhotoActions];
 }
 
 - (void)takePhotos:(id)sender {
@@ -1043,11 +1910,13 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
         self.photoStatus.stringValue = @"间隔请输入大于或等于 0 的秒数。";
         return;
     }
+    NSTimeInterval delay = (NSTimeInterval)self.delayMenu.indexOfSelectedItem;
     [self choosePhotoDirectory:@"选择这批照片的保存位置"
                     completion:^(NSURL *parent) {
                         [self capturePhotosIn:parent
                                         count:(NSUInteger)count
                                      interval:interval
+                                        delay:delay
                                        single:NO];
                     }];
 }
@@ -1055,18 +1924,36 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
 - (void)capturePhotosIn:(NSURL *)parent
                   count:(NSUInteger)count
                interval:(NSTimeInterval)interval
+                  delay:(NSTimeInterval)delay
                  single:(BOOL)single {
     if (![self canTakePhoto]) return;
     CMVideoDimensions capture = photo_dimensions(self.sizeMenu.titleOfSelectedItem);
+    ImageFormat fmt = (ImageFormat)self.formatMenu.indexOfSelectedItem;
+    BOOL stabilize = (self.stabilizeCheck.state == NSControlStateValueOn);
+    NSString *label = self.labelField.stringValue ?: @"";
+    AVCaptureDevice *device = self.cameraMenu.selectedItem.representedObject;
+    NSString *camName = device.localizedName ?: @"";
+    NSDictionary<NSString *, NSString *> *hwSnap = [self currentHardwareSnapshot];
+
     self.photoOperation = single ? PhotoSingle : PhotoMultiple;
-    self.photoStatus.stringValue = @"正在准备保存位置…";
+    self.photoStatus.stringValue =
+        delay > 0 ? [NSString stringWithFormat:@"延迟 %.0f 秒后拍摄…", delay] : @"正在采集清晰帧…";
     [self updatePhotoActions];
     CIContext *sharedContext = self.photoContext;
+
     dispatch_async(self.cameraQueue, ^{
         CameraStream *session = self.session;
         NSError *error = nil;
-        NSURL *directory =
-            session ? (single ? parent : make_photo_directory(parent, &error)) : nil;
+        NSURL *singleFile = nil;
+        NSURL *directory = nil;
+        if (session) {
+            if (single) {
+                singleFile = build_single_photo_url(parent, label, fmt, &error);
+                directory = singleFile.URLByDeletingLastPathComponent;
+            } else {
+                directory = make_photo_directory(parent, label, &error);
+            }
+        }
         if (!directory) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 self.photoOperation = PhotoIdle;
@@ -1077,32 +1964,38 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
         }
 
         PhotoBatch *batch = [PhotoBatch new];
+        batch.rootDirectory = parent;
         batch.directory = directory;
-        if (single) {
-            NSString *name = [NSString stringWithFormat:@"photo_%@.jpg", photo_stamp()];
-            batch.singleFile = [directory URLByAppendingPathComponent:name isDirectory:NO];
-        }
+        batch.singleFile = singleFile;
+        batch.label = label;
+        batch.cameraName = camName;
+        batch.hwSnapshot = hwSnap;
+        batch.imageFormat = fmt;
+        batch.stabilize = stabilize;
         batch.captureSize = capture;
         batch.total = count;
         batch.interval = interval;
         batch.frames = session.frames;
         batch.writer = dispatch_queue_create("camdeck.photos", DISPATCH_QUEUE_SERIAL);
         batch.context = sharedContext;
+
         __weak CameraWindow *weakSelf = self;
-        NSString *filename = batch.singleFile.lastPathComponent;
-        batch.progress = ^(NSUInteger saved, BOOL done, NSString *message) {
+        batch.progress = ^(NSUInteger saved, BOOL done, NSString *message, NSURL *savedFile, double sharp) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 CameraWindow *window = weakSelf;
                 if (!window || (!done && window.photoOperation == PhotoStopping)) return;
-                if (single && saved == 1) {
-                    window.photoStatus.stringValue =
-                        [NSString stringWithFormat:@"已保存 %@ · %d × %d", filename, capture.width,
-                                                   capture.height];
+                if (savedFile) {
+                    [window.savedHistory addObject:savedFile];
+                    [window triggerFlashFeedback];
+                    [window updateLabelCount];
+                }
+                if (single && saved == 1 && savedFile) {
+                    window.photoStatus.stringValue = [NSString
+                        stringWithFormat:@"已保存 %@ · 清晰度 %.0f", savedFile.lastPathComponent, sharp];
                 } else {
-                    window.photoStatus.stringValue =
-                        [NSString stringWithFormat:@"%@ · %lu / %lu 张 · %d × %d", message,
-                                                   (unsigned long)saved, (unsigned long)count,
-                                                   capture.width, capture.height];
+                    window.photoStatus.stringValue = [NSString
+                        stringWithFormat:@"%@ · %lu / %lu 张 · 清晰度 %.0f", message,
+                                         (unsigned long)saved, (unsigned long)count, sharp];
                 }
                 if (done) {
                     window.photoOperation = PhotoIdle;
@@ -1113,16 +2006,17 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
         dispatch_async(dispatch_get_main_queue(), ^{
             self.lastPhotoDirectory = directory;
             self.openPhotosButton.enabled = YES;
-            if (self.photoOperation != PhotoStopping) {
-                self.photoStatus.stringValue = @"正在等待画面…";
-            }
         });
         dispatch_async(session.frames, ^{
-            batch.nextShot = NSProcessInfo.processInfo.systemUptime;
+            batch.nextShot = NSProcessInfo.processInfo.systemUptime + delay;
             session.batch = batch;
         });
     });
 }
+
+// ============================================================================
+// Camera Selection & Full UVC Sidebar Inspector
+// ============================================================================
 
 - (void)reloadCameras:(id)sender {
     AVCaptureDevice *previous = self.cameraMenu.selectedItem.representedObject;
@@ -1172,120 +2066,312 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
 }
 
 - (void)setHardwareControls:(NSArray<CameraControl *> *)controls {
-    const UVCSpec *previous = NULL;
-    NSInteger index = self.parameterMenu.indexOfSelectedItem;
-    if (index >= 0 && index < (NSInteger)self.controls.count) {
-        previous = self.controls[index].address.spec;
-    }
-    [self.parameterMenu removeAllItems];
     self.controls = controls;
-    for (CameraControl *control in controls) {
-        [self.parameterMenu addItemWithTitle:@(control.address.spec->label)];
-        if (control.address.spec == previous) {
-            [self.parameterMenu selectItem:self.parameterMenu.lastItem];
+    for (NSView *v in [self.controlsStack.arrangedSubviews copy]) {
+        [self.controlsStack removeArrangedSubview:v];
+        [v removeFromSuperview];
+    }
+    [self.controlRows removeAllObjects];
+
+    if (!controls.count) {
+        NSTextField *empty = [NSTextField labelWithString:@"此设备未提供可读取的 USB UVC 参数。"];
+        empty.textColor = [NSColor secondaryLabelColor];
+        [self.controlsStack addArrangedSubview:empty];
+        self.lockManualButton.enabled = NO;
+        self.resetDefaultButton.enabled = NO;
+        return;
+    }
+
+    self.lockManualButton.enabled = YES;
+    self.resetDefaultButton.enabled = YES;
+
+    for (NSUInteger i = 0; i < controls.count; i++) {
+        CameraControl *control = controls[i];
+        ControlRow *row = [ControlRow new];
+        row.control = control;
+
+        NSTextField *nameLabel = [NSTextField labelWithString:@(control.address.spec->label)];
+        nameLabel.font = [NSFont systemFontOfSize:11.5];
+        [nameLabel.widthAnchor constraintEqualToConstant:92].active = YES;
+
+        NSStackView *rowView = nil;
+        if (control.choices.count) {
+            NSPopUpButton *popup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+            popup.controlSize = NSControlSizeSmall;
+            popup.font = [NSFont systemFontOfSize:11.5];
+            for (NSNumber *key in [[control.choices allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
+                [popup addItemWithTitle:control.choices[key]];
+                popup.lastItem.representedObject = key;
+                if (key.longLongValue == control.current) [popup selectItem:popup.lastItem];
+            }
+            popup.enabled = control.writable;
+            popup.tag = (NSInteger)i;
+            popup.target = self;
+            popup.action = @selector(popupControlChanged:);
+            row.popup = popup;
+            rowView = [NSStackView stackViewWithViews:@[ nameLabel, popup ]];
+        } else {
+            NSSlider *slider = [NSSlider sliderWithValue:control.current
+                                                minValue:control.minimum
+                                                maxValue:MAX(control.minimum + 1, control.maximum)
+                                                  target:self
+                                                  action:@selector(sliderControlChanged:)];
+            slider.controlSize = NSControlSizeSmall;
+            slider.continuous = YES;
+            slider.enabled = control.writable;
+            slider.tag = (NSInteger)i;
+
+            NSTextField *field = [NSTextField textFieldWithString:control_value(control, control.current)];
+            field.controlSize = NSControlSizeSmall;
+            field.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
+            field.enabled = control.writable;
+            field.tag = (NSInteger)i;
+            field.target = self;
+            field.action = @selector(fieldControlCommitted:);
+            [field.widthAnchor constraintEqualToConstant:58].active = YES;
+
+            row.slider = slider;
+            row.field = field;
+            rowView = [NSStackView stackViewWithViews:@[ nameLabel, slider, field ]];
         }
-    }
-    if (!controls.count) [self.parameterMenu addItemWithTitle:@"无可调参数"];
-    self.parameterMenu.enabled = controls.count > 0;
-    [self showControl:nil];
-}
-
-- (CameraControl *)selectedControl {
-    NSInteger index = self.parameterMenu.indexOfSelectedItem;
-    return index >= 0 && index < (NSInteger)self.controls.count ? self.controls[index] : nil;
-}
-
-- (void)showControl:(id)sender {
-    CameraControl *control = [self selectedControl];
-    self.choiceMenu.hidden = !control.choices.count;
-    self.slider.hidden = self.value.hidden = !control || control.choices.count;
-    self.applyButton.enabled = control.writable;
-    self.choiceMenu.enabled = self.slider.enabled = self.value.enabled = control.writable;
-    [self.choiceMenu removeAllItems];
-    for (NSNumber *key in [[control.choices allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
-        [self.choiceMenu addItemWithTitle:control.choices[key]];
-        self.choiceMenu.lastItem.representedObject = key;
-        if (key.longLongValue == control.current) {
-            [self.choiceMenu selectItem:self.choiceMenu.lastItem];
-        }
-    }
-    self.parameterStatus.stringValue = control ? @"" : @"此设备未提供可读取的 USB 硬件参数。";
-    if (control && !control.choices) {
-        self.slider.minValue = control.minimum;
-        self.slider.maxValue = MAX(control.minimum + 1, control.maximum);
-        self.slider.doubleValue = control.current;
-        self.value.stringValue = control_value(control, control.current);
-        self.parameterStatus.stringValue =
-            [NSString stringWithFormat:@"当前 %@   范围 %@–%@   步进 %@%@",
-                                       control_value(control, control.current),
-                                       control_value(control, control.minimum),
-                                       control_value(control, control.maximum),
-                                       control_value(control, control.step),
-                                       control.writable ? @"" : @"   当前只读"];
+        rowView.spacing = 6;
+        [self.controlsStack addArrangedSubview:rowView];
+        [rowView.widthAnchor constraintEqualToAnchor:self.controlsStack.widthAnchor].active = YES;
+        [self.controlRows addObject:row];
     }
 }
 
-- (void)sliderChanged:(id)sender {
-    CameraControl *control = [self selectedControl];
-    if (!control) return;
-    int64_t value =
-        control.minimum +
-        llround((self.slider.doubleValue - control.minimum) / control.step) * control.step;
-    value = MIN(value, control.minimum + (control.maximum - control.minimum) / control.step *
-                                             control.step);
-    self.value.stringValue = control_value(control, value);
+- (void)popupControlChanged:(NSPopUpButton *)sender {
+    NSInteger idx = sender.tag;
+    if (idx < 0 || idx >= (NSInteger)self.controlRows.count) return;
+    ControlRow *row = self.controlRows[idx];
+    int64_t val = [sender.selectedItem.representedObject longLongValue];
+    [self performHardwareUpdate:row.control value:val reloadAll:YES];
 }
 
-- (void)performHardwareUpdate:(CameraControl *)control value:(int64_t)value {
+- (void)sliderControlChanged:(NSSlider *)sender {
+    NSInteger idx = sender.tag;
+    if (idx < 0 || idx >= (NSInteger)self.controlRows.count) return;
+    ControlRow *row = self.controlRows[idx];
+    CameraControl *c = row.control;
+    int64_t val = c.minimum + llround((sender.doubleValue - c.minimum) / c.step) * c.step;
+    val = MIN(val, c.minimum + (c.maximum - c.minimum) / c.step * c.step);
+    val = MAX(val, c.minimum);
+    row.field.stringValue = control_value(c, val);
+
+    // Debounce live slider writes (120 ms) so USB stays responsive
+    self.pendingSliderRow = row;
+    self.pendingSliderValue = val;
+    [self.sliderDebounceTimer invalidate];
+    self.sliderDebounceTimer =
+        [NSTimer scheduledTimerWithTimeInterval:0.12
+                                         target:self
+                                       selector:@selector(flushSliderWrite:)
+                                       userInfo:nil
+                                        repeats:NO];
+}
+
+- (void)flushSliderWrite:(NSTimer *)timer {
+    ControlRow *row = self.pendingSliderRow;
+    int64_t val = self.pendingSliderValue;
+    self.pendingSliderRow = nil;
+    if (!row) return;
+    [self performHardwareUpdate:row.control value:val reloadAll:NO];
+}
+
+- (void)fieldControlCommitted:(NSTextField *)sender {
+    NSInteger idx = sender.tag;
+    if (idx < 0 || idx >= (NSInteger)self.controlRows.count) return;
+    ControlRow *row = self.controlRows[idx];
+    CameraControl *c = row.control;
+    NSScanner *scanner = [NSScanner scannerWithString:sender.stringValue];
+    double number = 0;
+    if (![scanner scanDouble:&number] || !scanner.isAtEnd || !isfinite(number)) {
+        self.parameterStatus.stringValue = @"请输入有效数字。";
+        sender.stringValue = control_value(c, c.current);
+        return;
+    }
+    double raw = number / c.address.spec->scale;
+    int64_t clamped = llround(raw);
+    clamped = MAX(c.minimum, MIN(c.maximum, clamped));
+    clamped = c.minimum + ((clamped - c.minimum) / c.step) * c.step;
+    row.slider.doubleValue = clamped;
+    sender.stringValue = control_value(c, clamped);
+    [self performHardwareUpdate:c value:clamped reloadAll:NO];
+}
+
+- (void)performHardwareUpdate:(CameraControl *)control value:(int64_t)value reloadAll:(BOOL)reloadAll {
     AVCaptureDevice *device = self.cameraMenu.selectedItem.representedObject;
     if (!device) return;
     NSInteger generation = self.generation;
-    self.refreshButton.enabled = self.applyButton.enabled = self.parameterMenu.enabled = NO;
-    self.parameterStatus.stringValue = control ? @"正在应用并读回参数…" : @"正在读取设备参数…";
+    self.parameterStatus.stringValue = control ? @"正在写入参数…" : @"正在读取设备参数…";
     dispatch_async(self.cameraQueue, ^{
         NSString *error = control ? write_control(device, control, value) : nil;
-        NSArray *controls = read_controls(device);
+        NSArray *controls = (reloadAll || !control) ? read_controls(device) : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
             if (generation != self.generation) return;
-            [self setHardwareControls:controls];
+            if (controls) {
+                [self setHardwareControls:controls];
+            } else if (control && !error) {
+                control.current = value;
+            }
             if (control) {
                 self.parameterStatus.stringValue =
-                    error ?: [NSString stringWithFormat:@"已读回 %@：%@",
+                    error ?: [NSString stringWithFormat:@"已应用 %@：%@",
                                                         @(control.address.spec->label),
                                                         control_value(control, value)];
+            } else {
+                self.parameterStatus.stringValue = @"参数已刷新。";
             }
-            self.refreshButton.enabled = YES;
         });
     });
 }
 
 - (void)refreshControls:(id)sender {
-    [self performHardwareUpdate:nil value:0];
+    [self performHardwareUpdate:nil value:0 reloadAll:YES];
 }
 
-- (void)applyControl:(id)sender {
-    CameraControl *control = [self selectedControl];
-    if (!control.writable) return;
-    int64_t value = 0;
-    if (control.choices.count) {
-        value = [self.choiceMenu.selectedItem.representedObject longLongValue];
-    } else {
-        NSScanner *scanner = [NSScanner scannerWithString:self.value.stringValue];
-        double number = 0;
-        if (![scanner scanDouble:&number] || !scanner.isAtEnd || !isfinite(number)) {
-            self.parameterStatus.stringValue = @"请输入范围内的数字。";
-            return;
-        }
-        double raw = number / control.address.spec->scale;
-        if (raw < control.minimum - 0.00001 || raw > control.maximum + 0.00001 ||
-            fabs(raw - round(raw)) > 0.00001) {
-            self.parameterStatus.stringValue = @"请输入范围内且符合步进的数字。";
-            return;
-        }
-        value = llround(raw);
-    }
-    [self performHardwareUpdate:control value:value];
+- (void)lockManualMode:(id)sender {
+    AVCaptureDevice *device = self.cameraMenu.selectedItem.representedObject;
+    if (!device) return;
+    NSInteger generation = self.generation;
+    self.parameterStatus.stringValue = @"正在锁定手动曝光、白平衡与对焦…";
+    dispatch_async(self.cameraQueue, ^{
+        apply_control_map(device, @{@"exposure_mode" : @1, @"wb_mode" : @0, @"focus_mode" : @0});
+        NSArray *controls = read_controls(device);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (generation != self.generation) return;
+            [self setHardwareControls:controls];
+            self.parameterStatus.stringValue = @"已锁定为手动模式（防止色温与曝光漂移）。";
+        });
+    });
 }
+
+- (void)resetDefaults:(id)sender {
+    AVCaptureDevice *device = self.cameraMenu.selectedItem.representedObject;
+    if (!device) return;
+    NSInteger generation = self.generation;
+    self.parameterStatus.stringValue = @"正在恢复硬件出厂默认值…";
+    dispatch_async(self.cameraQueue, ^{
+        reset_controls_to_default(device);
+        NSArray *controls = read_controls(device);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (generation != self.generation) return;
+            [self setHardwareControls:controls];
+            self.parameterStatus.stringValue = @"已恢复硬件出厂默认值。";
+        });
+    });
+}
+
+// ============================================================================
+// Presets (Hardware + Dataset Settings)
+// ============================================================================
+
+- (void)reloadPresetsMenu {
+    NSDictionary *presets = load_presets();
+    NSString *prev = self.presetMenu.titleOfSelectedItem;
+    [self.presetMenu removeAllItems];
+    NSArray *names = [[presets allKeys] sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+    if (names.count) {
+        [self.presetMenu addItemsWithTitles:names];
+        if (prev && [names containsObject:prev]) [self.presetMenu selectItemWithTitle:prev];
+        self.presetMenu.enabled = YES;
+    } else {
+        [self.presetMenu addItemWithTitle:@"暂无预设"];
+        self.presetMenu.enabled = NO;
+    }
+}
+
+- (void)savePreset:(id)sender {
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"保存拍摄与硬件预设";
+    alert.informativeText = @"将同时保存当前 UVC 硬件参数、分辨率、格式与防抖配置：";
+    [alert addButtonWithTitle:@"保存"];
+    [alert addButtonWithTitle:@"取消"];
+    NSTextField *input = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 240, 24)];
+    input.placeholderString = @"例如：白底-环形灯";
+    alert.accessoryView = input;
+    if ([alert runModal] != NSAlertFirstButtonReturn) return;
+    NSString *name = [input.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!name.length) return;
+
+    NSMutableDictionary *uvc = [NSMutableDictionary dictionary];
+    for (CameraControl *c in self.controls) {
+        uvc[@(c.address.spec->key)] = @(c.current);
+    }
+    NSMutableDictionary *presets = load_presets();
+    presets[name] = @{
+        @"uvc" : uvc,
+        @"format" : @(self.formatMenu.indexOfSelectedItem),
+        @"delay" : @(self.delayMenu.indexOfSelectedItem),
+        @"overlay" : @(self.overlayMenu.indexOfSelectedItem),
+        @"stabilize" : @(self.stabilizeCheck.state == NSControlStateValueOn),
+        @"label" : self.labelField.stringValue ?: @"",
+        @"directory" : self.singlePhotoDirectory.path ?: @"",
+    };
+    save_presets(presets);
+    [self reloadPresetsMenu];
+    [self.presetMenu selectItemWithTitle:name];
+    self.parameterStatus.stringValue = [NSString stringWithFormat:@"已保存预设「%@」。", name];
+}
+
+- (void)applyPreset:(id)sender {
+    if (!self.presetMenu.enabled) return;
+    NSString *name = self.presetMenu.titleOfSelectedItem;
+    NSDictionary *preset = load_presets()[name];
+    if (![preset isKindOfClass:[NSDictionary class]]) return;
+
+    if (preset[@"format"]) [self.formatMenu selectItemAtIndex:[preset[@"format"] integerValue]];
+    if (preset[@"delay"]) [self.delayMenu selectItemAtIndex:[preset[@"delay"] integerValue]];
+    if (preset[@"overlay"]) {
+        [self.overlayMenu selectItemAtIndex:[preset[@"overlay"] integerValue]];
+        [self overlayChanged:nil];
+    }
+    if (preset[@"stabilize"]) {
+        self.stabilizeCheck.state = [preset[@"stabilize"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    if ([preset[@"label"] isKindOfClass:[NSString class]]) {
+        self.labelField.stringValue = preset[@"label"];
+    }
+    NSString *dir = preset[@"directory"];
+    if ([dir isKindOfClass:[NSString class]] && dir.length &&
+        [NSFileManager.defaultManager fileExistsAtPath:dir]) {
+        [self setSinglePhotoFolder:[NSURL fileURLWithPath:dir isDirectory:YES]];
+    }
+    [self updateLabelCount];
+
+    NSDictionary *uvc = preset[@"uvc"];
+    AVCaptureDevice *device = self.cameraMenu.selectedItem.representedObject;
+    if (device && [uvc isKindOfClass:[NSDictionary class]] && uvc.count) {
+        NSInteger generation = self.generation;
+        self.parameterStatus.stringValue = [NSString stringWithFormat:@"正在应用预设「%@」…", name];
+        dispatch_async(self.cameraQueue, ^{
+            apply_control_map(device, uvc);
+            NSArray *controls = read_controls(device);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (generation != self.generation) return;
+                [self setHardwareControls:controls];
+                self.parameterStatus.stringValue = [NSString stringWithFormat:@"已加载预设「%@」。", name];
+            });
+        });
+    } else {
+        self.parameterStatus.stringValue = [NSString stringWithFormat:@"已加载预设「%@」。", name];
+    }
+}
+
+- (void)deletePreset:(id)sender {
+    if (!self.presetMenu.enabled) return;
+    NSString *name = self.presetMenu.titleOfSelectedItem;
+    NSMutableDictionary *presets = load_presets();
+    [presets removeObjectForKey:name];
+    save_presets(presets);
+    [self reloadPresetsMenu];
+    self.parameterStatus.stringValue = [NSString stringWithFormat:@"已删除预设「%@」。", name];
+}
+
+// ============================================================================
+// Preview & Stream Lifecycle
+// ============================================================================
 
 - (void)attachPreview:(AVSampleBufferDisplayLayer *)layer {
     [self.previewLayer removeFromSuperlayer];
@@ -1294,11 +2380,13 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
     self.previewLayer.frame = self.preview.bounds;
     self.previewLayer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
     self.previewLayer.videoGravity = AVLayerVideoGravityResizeAspect;
-    [self.preview.layer addSublayer:self.previewLayer];
+    [self.preview.layer insertSublayer:self.previewLayer atIndex:0];
 }
 
 - (void)start:(id)sender {
     self.photoReady = NO;
+    self.peakSharpness = 0.0;
+    [self.autoTrigger reset];
     self.photoStatus.stringValue = @"";
     [self updatePhotoActions];
     NSInteger generation = ++self.generation;
@@ -1358,7 +2446,25 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
                     }
                 });
             };
-            self.session = start_camera(device, size, fps, monitor, previewLayer, &error);
+            void (^onMetrics)(double, double) = ^(double sharpness, double motion) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    CameraWindow *window = weakSelf;
+                    if (!window || generation != window.generation) return;
+                    if (sharpness > window.peakSharpness) window.peakSharpness = sharpness;
+                    BOOL autoOn = (window.autoTriggerCheck.state == NSControlStateValueOn);
+                    NSString *tag = autoOn ? (window.autoTrigger.moving ? @" · 检测稳定中…" : @" · 等待放料") : @"";
+                    window.focusStatus.stringValue =
+                        [NSString stringWithFormat:@"清晰度 %.0f（峰值 %.0f）· 抖动 %.1f%@",
+                                                   sharpness, window.peakSharpness, motion, tag];
+                    if (autoOn && [window canTakePhoto] && window.singlePhotoDirectory) {
+                        NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+                        if ([window.autoTrigger updateWithMotion:motion now:now]) {
+                            [window takeSinglePhotoWithAuto:YES];
+                        }
+                    }
+                });
+            };
+            self.session = start_camera(device, size, fps, monitor, previewLayer, onMetrics, &error);
         }
         BOOL running = self.session != nil;
         NSArray *controls = device ? read_controls(device) : @[];
@@ -1385,6 +2491,10 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
     });
 }
 @end
+
+// ============================================================================
+// CLI Entrypoint (list / check / --version / GUI)
+// ============================================================================
 
 static void print_json(id value) {
     NSData *data =
@@ -1439,7 +2549,6 @@ static int check_capture(AVCaptureDevice *device, NSString *size, double fps) {
     __block NSUInteger measurementWindows = 0;
     FrameMonitor *monitor = [FrameMonitor new];
     monitor.report = ^(int w, int h, double rate) {
-        // Skip the first observation window while the camera starts streaming.
         if (++measurementWindows >= 2 && !width) {
             width = w;
             height = h;
@@ -1448,7 +2557,7 @@ static int check_capture(AVCaptureDevice *device, NSString *size, double fps) {
         }
     };
     NSError *error = nil;
-    CameraStream *session = start_camera(device, size, fps, monitor, nil, &error);
+    CameraStream *session = start_camera(device, size, fps, monitor, nil, nil, &error);
     if (!session) {
         fprintf(stderr, "%s\n", error.localizedDescription.UTF8String);
         return 1;

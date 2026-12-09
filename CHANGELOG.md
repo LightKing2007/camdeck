@@ -2,6 +2,16 @@
 
 All notable changes to **CamDeck** will be documented in this file.
 
+## [1.2.0] - 2026-12-09
+
+### Added
+- **Software Stabilization (Best-Frame Capture)**: Samples a short burst of frames and automatically saves the sharpest, lowest-motion frame—ideal for unstabilized industrial USB cameras.
+- **Real-Time Sharpness & Motion Focus Assist**: Live center-ROI Laplacian sharpness score, peak tracker with reset, and inter-frame motion indicator on both macOS and Windows.
+- **Hands-Free Auto-Trigger Capture**: Automatically triggers a stabilized capture once placement motion settles, plus configurable 0–3s delayed shutter.
+- **Dataset Collection Workflow**: Class/category label input with automatic subfolder archiving and live per-class counter, Spacebar shutter, `⌘Z`/`Ctrl+Z` undo last photo, capture flash + beep feedback, and automatic UTF-8 BOM `metadata.csv` logging.
+- **Preview Overlays & Image Formats**: Non-destructive crosshair, rule-of-thirds grid, and 1:1 framing box overlays; selectable JPEG (95), JPEG (98), and lossless PNG output.
+- **Full UVC Sidebar & Presets (macOS)** / **Capture Presets (Windows)**: Expanded scrollable UVC hardware parameter inspector with 120ms debounced live sliders, one-click Manual Mode Lock (exposure/WB/focus), UVC `GET_DEF` factory reset, and named JSON preset save/load/delete.
+
 ## [1.1.0] - 2026-12-09
 
 ### Added
