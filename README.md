@@ -2,11 +2,30 @@
   <img src="assets/icon.png" width="128" height="128" alt="CamDeck Icon">
 </p>
 
-# CamDeck
+<h1 align="center">CamDeck</h1>
 
-轻量级跨平台摄像头控制台，支持 **macOS（原生 AppKit / CoreMediaIO / IOKit UVC）** 与 **Windows（DirectShow / FFmpeg / Tkinter）**。
+<p align="center">
+  轻量级跨平台摄像头控制台，支持 <strong>macOS（原生 AppKit / CoreMediaIO / IOKit UVC）</strong> 与 <strong>Windows（DirectShow / FFmpeg / Tkinter）</strong>。
+</p>
 
-提供实时低延迟取景预览、精确分辨率与帧率切换、UVC 硬件参数调节、单张拍照与定时批量连拍功能。
+<p align="center">
+  <a href="https://github.com/LightKing2007/camdeck/releases/latest">
+    <img src="https://img.shields.io/github/v/release/LightKing2007/camdeck?style=flat-square&color=00b86b&label=Release" alt="Latest Release">
+  </a>
+  <a href="https://github.com/LightKing2007/camdeck/actions/workflows/ci.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/LightKing2007/camdeck/ci.yml?style=flat-square&label=CI" alt="CI Status">
+  </a>
+  <a href="https://github.com/LightKing2007/camdeck/releases">
+    <img src="https://img.shields.io/github/downloads/LightKing2007/camdeck/total?style=flat-square&color=2b7fff&label=Downloads" alt="Downloads">
+  </a>
+  <img src="https://img.shields.io/badge/macOS-Universal-1d1d1f?style=flat-square&logo=apple&logoColor=white" alt="macOS Universal">
+  <img src="https://img.shields.io/badge/Windows-x64-0078d6?style=flat-square&logo=windows&logoColor=white" alt="Windows x64">
+  <a href="LICENSE">
+    <img src="https://img.shields.io/github/license/LightKing2007/camdeck?style=flat-square&color=6e7781&label=License" alt="MIT License">
+  </a>
+</p>
+
+提供实时低延迟取景预览、精确分辨率与帧率切换、中心局部放大对焦、UVC 硬件参数调节、软件防抖优选与单张/批量连拍功能。
 
 ## 主要特性
 
