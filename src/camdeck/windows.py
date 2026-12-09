@@ -432,7 +432,9 @@ class CameraWindow:
         self.measured_fps = "正在测量"
         self.preview_image = None
         self.preview_draw_rect: tuple[float, float, float, float] | None = None
+        self.last_guide_state: tuple[str, tuple[float, float, float, float] | None] | None = None
         self.flash_until: float = 0.0
+        self.last_focus_ui_update: float = 0.0
 
         self.prev_thumb: list[int] | None = None
         self.sharpness: float = 0.0
@@ -493,10 +495,11 @@ class CameraWindow:
         self.preview.pack(fill="both", expand=True)
         self.preview_item = self.preview.create_image(0, 0)
 
-        status_bar = ttk.Frame(left)
+        status_bar = ttk.Frame(left, height=24)
         status_bar.pack(fill="x", pady=(6, 0))
-        ttk.Label(status_bar, textvariable=self.status).pack(side="left")
-        ttk.Label(status_bar, textvariable=self.focus_status, foreground="#0b6bcb").pack(side="right")
+        status_bar.pack_propagate(False)
+        ttk.Label(status_bar, textvariable=self.status, font="TkFixedFont").pack(side="left")
+        ttk.Label(status_bar, textvariable=self.focus_status, font="TkFixedFont", foreground="#0b6bcb").pack(side="right")
 
         # Right sidebar
         sidebar = ttk.Frame(main, width=300)
@@ -589,8 +592,11 @@ class CameraWindow:
         ttk.Button(preset_btns, text="加载", command=self.apply_preset).pack(side="left", expand=True, fill="x", padx=3)
         ttk.Button(preset_btns, text="删除", command=self.delete_preset).pack(side="left", expand=True, fill="x", padx=(3, 0))
 
-        ttk.Label(sidebar, textvariable=self.photo_status, wraplength=280, foreground="#222222").pack(
-            anchor="w", fill="x", pady=(4, 0)
+        status_box = ttk.Frame(sidebar, height=44)
+        status_box.pack(fill="x", pady=(4, 0))
+        status_box.pack_propagate(False)
+        ttk.Label(status_box, textvariable=self.photo_status, wraplength=280, foreground="#222222").pack(
+            anchor="nw", fill="x"
         )
 
         # Keyboard shortcuts
@@ -788,9 +794,13 @@ class CameraWindow:
             self.status.set(f"摄像头启动失败：{error}")
         self.update_controls()
 
-    def redraw_guides(self) -> None:
-        self.preview.delete("guide")
+    def redraw_guides(self, force: bool = True) -> None:
         mode = self.overlay_var.get()
+        state = (mode, self.preview_draw_rect)
+        if not force and state == self.last_guide_state:
+            return
+        self.last_guide_state = state
+        self.preview.delete("guide")
         if mode == "无" or self.preview_draw_rect is None:
             return
         x0, y0, x1, y1 = self.preview_draw_rect
@@ -827,7 +837,7 @@ class CameraWindow:
         self.preview_image = ImageTk.PhotoImage(image)
         self.preview.coords(self.preview_item, width / 2, height / 2)
         self.preview.itemconfigure(self.preview_item, image=self.preview_image)
-        self.redraw_guides()
+        self.redraw_guides(force=False)
 
         if self.rate_start is None:
             self.rate_start = frame.sequence, frame.time
@@ -1186,12 +1196,14 @@ class CameraWindow:
             self.prev_thumb = thumb
             if self.sharpness > self.peak_sharpness:
                 self.peak_sharpness = self.sharpness
-            state_tag = ""
-            if self.auto_trigger_var.get():
-                state_tag = " · 等待放料" if self.auto_tracker.state == "IDLE" else " · 检测稳定中…"
-            self.focus_status.set(
-                f"清晰度 {self.sharpness:.0f}（峰值 {self.peak_sharpness:.0f}）· 抖动 {self.motion:.1f}{state_tag}"
-            )
+            if now - self.last_focus_ui_update >= 0.20:
+                self.last_focus_ui_update = now
+                state_tag = ""
+                if self.auto_trigger_var.get():
+                    state_tag = " · 等待放料" if self.auto_tracker.state == "IDLE" else " · 检测稳定中…"
+                self.focus_status.set(
+                    f"清晰度 {self.sharpness:4.0f}（峰值 {self.peak_sharpness:4.0f}）· 抖动 {self.motion:4.1f}{state_tag}"
+                )
             self.draw_preview(frame)
             if self.auto_trigger_var.get() and self.job is None and self.pending is None:
                 if self.auto_tracker.update(self.motion, now):

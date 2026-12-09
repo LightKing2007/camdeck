@@ -2,6 +2,11 @@
 
 All notable changes to **CamDeck** will be documented in this file.
 
+## [1.2.1] - 2026-12-09
+
+### Fixed
+- Eliminated UI layout jitter on both macOS and Windows by replacing intrinsic-size-coupled status rows with fixed-height, monospaced-digit status bars, pinning preview/sidebar constraints, throttling focus metric text refresh to 5 Hz, updating macOS UVC controls in place without scroll jumps, and avoiding redundant Windows overlay redraws.
+
 ## [1.2.0] - 2026-12-09
 
 ### Added

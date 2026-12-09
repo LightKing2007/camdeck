@@ -1190,7 +1190,7 @@ static CameraStream *start_camera(AVCaptureDevice *device, NSString *size, doubl
             if (batch && !batch.finished) {
                 [batch processFrame:latest sharpness:metrics.sharpness motion:metrics.motion now:now];
             }
-            if (metricsCallback && (now - lastMetricsReport >= 0.12)) {
+            if (metricsCallback && (now - lastMetricsReport >= 0.20)) {
                 lastMetricsReport = now;
                 metricsCallback(metrics.sharpness, metrics.motion);
             }
@@ -1395,6 +1395,7 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
 @property NSButton *refreshButton, *lockManualButton, *resetDefaultButton;
 @property NSTextField *labelField, *photoCount, *photoInterval;
 @property NSStackView *controlsStack;
+@property NSScrollView *controlsScroll;
 @property NSMutableArray<ControlRow *> *controlRows;
 @property NSMutableArray<NSURL *> *savedHistory;
 @property NSURL *lastPhotoDirectory, *singlePhotoDirectory;
@@ -1455,6 +1456,7 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
 
     self.cameraMenu.target = self;
     self.cameraMenu.action = @selector(cameraChanged:);
+    [self.cameraMenu.widthAnchor constraintLessThanOrEqualToConstant:220].active = YES;
     self.sizeMenu.target = self;
     self.sizeMenu.action = @selector(sizeChanged:);
     self.fpsMenu.target = self;
@@ -1496,19 +1498,52 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
     ]];
 
     self.status = [NSTextField labelWithString:@"正在查找摄像头…"];
+    self.status.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
+    self.status.maximumNumberOfLines = 1;
+    self.status.usesSingleLineMode = YES;
+    self.status.lineBreakMode = NSLineBreakByTruncatingTail;
+    self.status.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.status setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                          forOrientation:NSLayoutConstraintOrientationHorizontal];
+
     self.focusStatus = [NSTextField labelWithString:@"清晰度 --（峰值 --）· 抖动 --"];
+    self.focusStatus.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
     self.focusStatus.textColor = [NSColor systemBlueColor];
+    self.focusStatus.alignment = NSTextAlignmentRight;
+    self.focusStatus.maximumNumberOfLines = 1;
+    self.focusStatus.usesSingleLineMode = YES;
+    self.focusStatus.lineBreakMode = NSLineBreakByTruncatingTail;
+    self.focusStatus.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.focusStatus setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                               forOrientation:NSLayoutConstraintOrientationHorizontal];
 
-    NSStackView *statusRow = [NSStackView stackViewWithViews:@[ self.status, self.focusStatus ]];
-    statusRow.distribution = NSStackViewDistributionEqualSpacing;
-
-    NSStackView *leftPane = [NSStackView stackViewWithViews:@[ self.preview, statusRow ]];
-    leftPane.orientation = NSUserInterfaceLayoutOrientationVertical;
-    leftPane.alignment = NSLayoutAttributeLeading;
-    leftPane.spacing = 8;
+    NSView *statusBar = [NSView new];
+    statusBar.translatesAutoresizingMaskIntoConstraints = NO;
+    [statusBar addSubview:self.status];
+    [statusBar addSubview:self.focusStatus];
     [NSLayoutConstraint activateConstraints:@[
-        [self.preview.widthAnchor constraintEqualToAnchor:leftPane.widthAnchor],
-        [statusRow.widthAnchor constraintEqualToAnchor:leftPane.widthAnchor],
+        [statusBar.heightAnchor constraintEqualToConstant:20],
+        [self.status.leadingAnchor constraintEqualToAnchor:statusBar.leadingAnchor],
+        [self.status.centerYAnchor constraintEqualToAnchor:statusBar.centerYAnchor],
+        [self.focusStatus.trailingAnchor constraintEqualToAnchor:statusBar.trailingAnchor],
+        [self.focusStatus.centerYAnchor constraintEqualToAnchor:statusBar.centerYAnchor],
+        [self.status.trailingAnchor constraintLessThanOrEqualToAnchor:self.focusStatus.leadingAnchor
+                                                             constant:-12],
+    ]];
+
+    NSView *leftPane = [NSView new];
+    leftPane.translatesAutoresizingMaskIntoConstraints = NO;
+    self.preview.translatesAutoresizingMaskIntoConstraints = NO;
+    [leftPane addSubview:self.preview];
+    [leftPane addSubview:statusBar];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.preview.topAnchor constraintEqualToAnchor:leftPane.topAnchor],
+        [self.preview.leadingAnchor constraintEqualToAnchor:leftPane.leadingAnchor],
+        [self.preview.trailingAnchor constraintEqualToAnchor:leftPane.trailingAnchor],
+        [statusBar.topAnchor constraintEqualToAnchor:self.preview.bottomAnchor constant:8],
+        [statusBar.leadingAnchor constraintEqualToAnchor:leftPane.leadingAnchor],
+        [statusBar.trailingAnchor constraintEqualToAnchor:leftPane.trailingAnchor],
+        [statusBar.bottomAnchor constraintEqualToAnchor:leftPane.bottomAnchor],
     ]];
 
     // Right sidebar: Dataset + Batch + UVC Controls + Presets
@@ -1526,7 +1561,13 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
 
     self.labelCountStatus = [NSTextField labelWithString:@""];
     self.labelCountStatus.textColor = [NSColor secondaryLabelColor];
-    self.labelCountStatus.font = [NSFont systemFontOfSize:11.5];
+    self.labelCountStatus.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightRegular];
+    self.labelCountStatus.maximumNumberOfLines = 1;
+    self.labelCountStatus.usesSingleLineMode = YES;
+    self.labelCountStatus.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self.labelCountStatus.heightAnchor constraintEqualToConstant:16].active = YES;
+    [self.labelCountStatus setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                                    forOrientation:NSLayoutConstraintOrientationHorizontal];
 
     self.formatMenu = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
     [self.formatMenu addItemsWithTitles:@[ @"JPEG (95)", @"JPEG (98)", @"PNG 无损" ]];
@@ -1576,8 +1617,13 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
     batchRow.spacing = 6;
 
     self.photoStatus = [NSTextField labelWithString:@""];
+    self.photoStatus.maximumNumberOfLines = 1;
+    self.photoStatus.usesSingleLineMode = YES;
     self.photoStatus.lineBreakMode = NSLineBreakByTruncatingMiddle;
-    self.photoStatus.font = [NSFont systemFontOfSize:11.5];
+    self.photoStatus.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightRegular];
+    [self.photoStatus.heightAnchor constraintEqualToConstant:16].active = YES;
+    [self.photoStatus setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                               forOrientation:NSLayoutConstraintOrientationHorizontal];
 
     // Hardware Controls & Presets Section
     self.refreshButton = button(@"读取", self, @selector(refreshControls:));
@@ -1603,6 +1649,7 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
     self.controlsStack.translatesAutoresizingMaskIntoConstraints = NO;
 
     NSScrollView *controlsScroll = [NSScrollView new];
+    self.controlsScroll = controlsScroll;
     controlsScroll.hasVerticalScroller = YES;
     controlsScroll.borderType = NSBezelBorder;
     controlsScroll.drawsBackground = NO;
@@ -1616,13 +1663,18 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
         [self.controlsStack.bottomAnchor constraintEqualToAnchor:docView.bottomAnchor constant:-8],
     ]];
     controlsScroll.documentView = docView;
-    [controlsScroll.heightAnchor constraintGreaterThanOrEqualToConstant:220].active = YES;
+    [controlsScroll.heightAnchor constraintGreaterThanOrEqualToConstant:200].active = YES;
     [docView.widthAnchor constraintEqualToAnchor:controlsScroll.contentView.widthAnchor].active = YES;
 
     self.parameterStatus = [NSTextField labelWithString:@""];
+    self.parameterStatus.maximumNumberOfLines = 1;
+    self.parameterStatus.usesSingleLineMode = YES;
     self.parameterStatus.lineBreakMode = NSLineBreakByTruncatingTail;
-    self.parameterStatus.font = [NSFont systemFontOfSize:11.5];
+    self.parameterStatus.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightRegular];
     self.parameterStatus.textColor = [NSColor secondaryLabelColor];
+    [self.parameterStatus.heightAnchor constraintEqualToConstant:16].active = YES;
+    [self.parameterStatus setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                                   forOrientation:NSLayoutConstraintOrientationHorizontal];
 
     NSStackView *sidebar = [NSStackView stackViewWithViews:@[
         section_header(@"中药饮片数据集采集"),
@@ -1634,35 +1686,41 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
     sidebar.orientation = NSUserInterfaceLayoutOrientationVertical;
     sidebar.alignment = NSLayoutAttributeLeading;
     sidebar.spacing = 7;
+    sidebar.translatesAutoresizingMaskIntoConstraints = NO;
     [sidebar.widthAnchor constraintEqualToConstant:340].active = YES;
     [controlsScroll.widthAnchor constraintEqualToAnchor:sidebar.widthAnchor].active = YES;
     [labelRow.widthAnchor constraintEqualToAnchor:sidebar.widthAnchor].active = YES;
     [presetRow.widthAnchor constraintEqualToAnchor:sidebar.widthAnchor].active = YES;
-    [self.photoStatus.widthAnchor constraintLessThanOrEqualToAnchor:sidebar.widthAnchor].active = YES;
-    [self.parameterStatus.widthAnchor constraintLessThanOrEqualToAnchor:sidebar.widthAnchor].active = YES;
+    [self.labelCountStatus.widthAnchor constraintEqualToAnchor:sidebar.widthAnchor].active = YES;
+    [self.photoStatus.widthAnchor constraintEqualToAnchor:sidebar.widthAnchor].active = YES;
+    [self.parameterStatus.widthAnchor constraintEqualToAnchor:sidebar.widthAnchor].active = YES;
 
-    NSStackView *mainSplit = [NSStackView stackViewWithViews:@[ leftPane, sidebar ]];
-    mainSplit.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-    mainSplit.alignment = NSLayoutAttributeTop;
-    mainSplit.spacing = 12;
-
-    NSStackView *rootLayout = [NSStackView stackViewWithViews:@[ topBar, mainSplit ]];
-    rootLayout.orientation = NSUserInterfaceLayoutOrientationVertical;
-    rootLayout.alignment = NSLayoutAttributeLeading;
-    rootLayout.spacing = 10;
-    rootLayout.edgeInsets = NSEdgeInsetsMake(12, 14, 12, 14);
-    rootLayout.translatesAutoresizingMaskIntoConstraints = NO;
-
-    NSView *content = self.window.contentView;
-    [content addSubview:rootLayout];
+    NSView *mainSplit = [NSView new];
+    mainSplit.translatesAutoresizingMaskIntoConstraints = NO;
+    [mainSplit addSubview:leftPane];
+    [mainSplit addSubview:sidebar];
     [NSLayoutConstraint activateConstraints:@[
-        [rootLayout.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
-        [rootLayout.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
-        [rootLayout.topAnchor constraintEqualToAnchor:content.topAnchor],
-        [rootLayout.bottomAnchor constraintEqualToAnchor:content.bottomAnchor],
-        [mainSplit.widthAnchor constraintEqualToAnchor:rootLayout.widthAnchor constant:-28],
-        [leftPane.heightAnchor constraintEqualToAnchor:mainSplit.heightAnchor],
-        [sidebar.heightAnchor constraintEqualToAnchor:mainSplit.heightAnchor],
+        [leftPane.leadingAnchor constraintEqualToAnchor:mainSplit.leadingAnchor],
+        [leftPane.topAnchor constraintEqualToAnchor:mainSplit.topAnchor],
+        [leftPane.bottomAnchor constraintEqualToAnchor:mainSplit.bottomAnchor],
+        [sidebar.leadingAnchor constraintEqualToAnchor:leftPane.trailingAnchor constant:12],
+        [sidebar.trailingAnchor constraintEqualToAnchor:mainSplit.trailingAnchor],
+        [sidebar.topAnchor constraintEqualToAnchor:mainSplit.topAnchor],
+        [sidebar.bottomAnchor constraintEqualToAnchor:mainSplit.bottomAnchor],
+    ]];
+
+    topBar.translatesAutoresizingMaskIntoConstraints = NO;
+    NSView *content = self.window.contentView;
+    [content addSubview:topBar];
+    [content addSubview:mainSplit];
+    [NSLayoutConstraint activateConstraints:@[
+        [topBar.topAnchor constraintEqualToAnchor:content.topAnchor constant:12],
+        [topBar.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:14],
+        [topBar.trailingAnchor constraintLessThanOrEqualToAnchor:content.trailingAnchor constant:-14],
+        [mainSplit.topAnchor constraintEqualToAnchor:topBar.bottomAnchor constant:10],
+        [mainSplit.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:14],
+        [mainSplit.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-14],
+        [mainSplit.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-12],
     ]];
 
     // Keyboard shortcuts (Space to capture, Cmd+Z to undo last shot when not editing text)
@@ -2067,6 +2125,41 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
 
 - (void)setHardwareControls:(NSArray<CameraControl *> *)controls {
     self.controls = controls;
+    if (controls.count > 0 && controls.count == self.controlRows.count) {
+        BOOL sameSpecs = YES;
+        for (NSUInteger i = 0; i < controls.count; i++) {
+            if (controls[i].address.spec != self.controlRows[i].control.address.spec) {
+                sameSpecs = NO;
+                break;
+            }
+        }
+        if (sameSpecs) {
+            for (NSUInteger i = 0; i < controls.count; i++) {
+                CameraControl *control = controls[i];
+                ControlRow *row = self.controlRows[i];
+                row.control = control;
+                if (row.popup) {
+                    row.popup.enabled = control.writable;
+                    for (NSMenuItem *item in row.popup.itemArray) {
+                        if ([item.representedObject longLongValue] == control.current) {
+                            [row.popup selectItem:item];
+                            break;
+                        }
+                    }
+                } else {
+                    row.slider.minValue = control.minimum;
+                    row.slider.maxValue = MAX(control.minimum + 1, control.maximum);
+                    row.slider.doubleValue = control.current;
+                    row.slider.enabled = control.writable;
+                    row.field.stringValue = control_value(control, control.current);
+                    row.field.enabled = control.writable;
+                }
+            }
+            return;
+        }
+    }
+
+    NSPoint savedOrigin = self.controlsScroll.contentView.bounds.origin;
     for (NSView *v in [self.controlsStack.arrangedSubviews copy]) {
         [self.controlsStack removeArrangedSubview:v];
         [v removeFromSuperview];
@@ -2139,6 +2232,8 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
         [rowView.widthAnchor constraintEqualToAnchor:self.controlsStack.widthAnchor].active = YES;
         [self.controlRows addObject:row];
     }
+    [self.controlsScroll.contentView scrollToPoint:savedOrigin];
+    [self.controlsScroll reflectScrolledClipView:self.controlsScroll.contentView];
 }
 
 - (void)popupControlChanged:(NSPopUpButton *)sender {
