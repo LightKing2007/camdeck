@@ -19,12 +19,6 @@ from typing import BinaryIO
 from uuid import uuid4
 
 from camdeck import APP_NAME, __version__
-from camdeck.updater import (
-    UpdateInfo,
-    check_for_update,
-    download_and_verify,
-    launch_windows_installer,
-)
 from camdeck.dataset import (
     VALID_IMAGE_FORMATS,
     AutoTriggerTracker,
@@ -36,6 +30,12 @@ from camdeck.dataset import (
     compute_sharpness_and_luma,
     count_label_photos,
     sanitize_label,
+)
+from camdeck.updater import (
+    UpdateInfo,
+    check_for_update,
+    download_and_verify,
+    launch_windows_installer,
 )
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
