@@ -2,6 +2,11 @@
 
 All notable changes to **CamDeck** will be documented in this file.
 
+## [1.3.0] - 2026-12-09
+
+### Added
+- **Built-In Auto-Updater (macOS & Windows)**: Automatically checks GitHub Releases on startup (and via the "检查更新" button/menu), verifies downloaded packages against `SHA256SUMS.txt`, and performs one-click in-place upgrades with automatic restart.
+
 ## [1.2.1] - 2026-12-09
 
 ### Fixed

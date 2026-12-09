@@ -6,4 +6,4 @@ __all__ = ["APP_NAME", "BUNDLE_ID", "__version__"]
 
 APP_NAME = "CamDeck"
 BUNDLE_ID = "cn.lightking.camdeck"
-__version__ = "1.2.1"
+__version__ = "1.3.0"

@@ -19,6 +19,12 @@ from typing import BinaryIO
 from uuid import uuid4
 
 from camdeck import APP_NAME, __version__
+from camdeck.updater import (
+    UpdateInfo,
+    check_for_update,
+    download_and_verify,
+    launch_windows_installer,
+)
 from camdeck.dataset import (
     VALID_IMAGE_FORMATS,
     AutoTriggerTracker,
@@ -483,6 +489,9 @@ class CameraWindow:
         self.overlay_menu.bind("<<ComboboxSelected>>", lambda _e: self.redraw_guides())
 
         ttk.Button(toolbar, text="重置峰值", command=self.reset_peak).pack(side="left", padx=2)
+        ttk.Button(toolbar, text="检查更新", command=lambda: self.check_updates(silent=False)).pack(
+            side="right", padx=(4, 0)
+        )
         ttk.Button(toolbar, text="复制诊断", command=self.copy_diagnostics).pack(side="right")
 
         # Main split: left preview + right control sidebar
@@ -608,6 +617,7 @@ class CameraWindow:
         self.update_label_count()
         self.refresh()
         root.after(40, self.tick)
+        root.after(2500, lambda: self.check_updates(silent=True))
 
     def _format_label(self, key: str) -> str:
         return VALID_IMAGE_FORMATS.get(key, VALID_IMAGE_FORMATS["jpg95"])[0]
@@ -708,6 +718,58 @@ class CameraWindow:
         self.root.clipboard_clear()
         self.root.clipboard_append(f"{APP_NAME} Windows {__version__}\n{self.status.get()}\n{report}")
         self.photo_status.set("设备诊断信息已复制。")
+
+    def check_updates(self, silent: bool = False) -> None:
+        if not silent:
+            self.photo_status.set("正在检查新版本…")
+
+        def worker() -> None:
+            try:
+                info = check_for_update(current_version=__version__, platform="win32")
+            except Exception as error:
+                if not silent:
+                    self.root.after(0, lambda err=error: self.photo_status.set(f"检查更新失败：{err}"))
+                return
+            self.root.after(0, lambda res=info: self._on_update_checked(res, silent))
+
+        Thread(target=worker, daemon=True).start()
+
+    def _on_update_checked(self, info: UpdateInfo | None, silent: bool) -> None:
+        from tkinter import messagebox
+
+        if info is None:
+            if not silent:
+                self.photo_status.set(f"当前已是最新版本（v{__version__}）。")
+                messagebox.showinfo("检查更新", f"{APP_NAME} 当前已是最新版本（v{__version__}）。", parent=self.root)
+            return
+
+        notes = info.notes[:400] + ("…" if len(info.notes) > 400 else "")
+        prompt = f"发现新版本 {APP_NAME} v{info.version}（当前 v{__version__}）。\n\n"
+        if notes:
+            prompt += f"更新说明：\n{notes}\n\n"
+        prompt += "是否立即下载并安装更新？"
+        if not messagebox.askyesno("发现新版本", prompt, parent=self.root):
+            return
+
+        self.photo_status.set(f"正在下载 v{info.version} 安装包并校验 SHA256…")
+
+        def download_worker() -> None:
+            try:
+                installer = download_and_verify(info)
+            except Exception as error:
+                self.root.after(0, lambda err=error: self.photo_status.set(f"更新下载失败：{err}"))
+                return
+            self.root.after(0, lambda path=installer: self._apply_windows_update(path))
+
+        Thread(target=download_worker, daemon=True).start()
+
+    def _apply_windows_update(self, installer: Path) -> None:
+        try:
+            launch_windows_installer(installer)
+        except OSError as error:
+            self.photo_status.set(f"无法启动安装程序：{error}")
+            return
+        self.close()
 
     def refresh(self) -> None:
         self.run_probe(cameras, self.show_cameras, "正在查找摄像头…")

@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
+#import <CommonCrypto/CommonDigest.h>
 #import <CoreImage/CoreImage.h>
 #import <CoreMediaIO/CMIOHardware.h>
 #import <IOKit/IOCFPlugIn.h>
@@ -1336,7 +1337,7 @@ static NSTextField *section_header(NSString *title) {
     return label;
 }
 
-static void setup_main_menu(void) {
+static void setup_main_menu(id target) {
     NSMenu *mainMenu = [NSMenu new];
 
     NSMenuItem *appItem = [NSMenuItem new];
@@ -1344,6 +1345,11 @@ static void setup_main_menu(void) {
     [appMenu addItemWithTitle:@"关于 CamDeck"
                        action:@selector(orderFrontStandardAboutPanel:)
                 keyEquivalent:@""];
+    NSMenuItem *updateItem = [[NSMenuItem alloc] initWithTitle:@"检查更新…"
+                                                        action:@selector(checkUpdatesManually:)
+                                                 keyEquivalent:@""];
+    updateItem.target = target;
+    [appMenu addItem:updateItem];
     [appMenu addItem:[NSMenuItem separatorItem]];
     [appMenu addItemWithTitle:@"隐藏 CamDeck" action:@selector(hide:) keyEquivalent:@"h"];
     [appMenu addItemWithTitle:@"退出 CamDeck" action:@selector(terminate:) keyEquivalent:@"q"];
@@ -1419,7 +1425,7 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
 @implementation CameraWindow
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
-    setup_main_menu();
+    setup_main_menu(self);
     self.cameraQueue = dispatch_queue_create("camdeck.configuration", DISPATCH_QUEUE_SERIAL);
     self.photoContext = [CIContext contextWithOptions:nil];
     self.controlRows = [NSMutableArray array];
@@ -1464,6 +1470,7 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
 
     self.reloadButton = button(@"刷新设备", self, @selector(reloadCameras:));
     self.resetPeakButton = button(@"重置峰值", self, @selector(resetPeak:));
+    NSButton *updateButton = button(@"检查更新", self, @selector(checkUpdatesManually:));
 
     NSStackView *topBar = [NSStackView stackViewWithViews:@[
         [NSTextField labelWithString:@"摄像头"], self.cameraMenu,
@@ -1471,7 +1478,8 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
         [NSTextField labelWithString:@"帧率"], self.fpsMenu,
         self.reloadButton,
         [NSTextField labelWithString:@"辅助线"], self.overlayMenu,
-        self.resetPeakButton
+        self.resetPeakButton,
+        updateButton
     ]];
     topBar.spacing = 8;
 
@@ -1749,6 +1757,10 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
     [self reloadCameras:nil];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+                       [self checkUpdatesSilent:YES];
+                   });
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
@@ -2584,6 +2596,232 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
                            });
         }
     });
+}
+
+// ============================================================================
+// Auto-Updater (GitHub Releases + SHA256 Verification + Self-Replace)
+// ============================================================================
+
+static NSArray<NSNumber *> *parse_version_parts(NSString *version) {
+    NSString *trimmed = [version stringByTrimmingCharactersInSet:
+        [NSCharacterSet characterSetWithCharactersInString:@"vV \t\r\n"]];
+    NSMutableArray<NSNumber *> *parts = [NSMutableArray array];
+    for (NSString *chunk in [trimmed componentsSeparatedByString:@"."]) {
+        [parts addObject:@(chunk.integerValue)];
+    }
+    return parts;
+}
+
+static BOOL is_newer_version(NSString *latest, NSString *current) {
+    NSArray<NSNumber *> *a = parse_version_parts(latest);
+    NSArray<NSNumber *> *b = parse_version_parts(current);
+    NSUInteger count = MAX(a.count, b.count);
+    for (NSUInteger i = 0; i < count; i++) {
+        NSInteger av = i < a.count ? a[i].integerValue : 0;
+        NSInteger bv = i < b.count ? b[i].integerValue : 0;
+        if (av != bv) return av > bv;
+    }
+    return NO;
+}
+
+static NSString *sha256_of_file(NSURL *fileURL) {
+    NSData *data = [NSData dataWithContentsOfURL:fileURL options:NSDataReadingMappedIfSafe error:nil];
+    if (!data) return nil;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        [hex appendFormat:@"%02x", digest[i]];
+    }
+    return hex;
+}
+
+static NSString *find_expected_sha256(NSString *sumsText, NSString *filename) {
+    for (NSString *rawLine in [sumsText componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+        NSString *line = [rawLine stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        if (line.length < 66) continue;
+        NSString *hash = [[line substringToIndex:64] lowercaseString];
+        NSString *rest = [[line substringFromIndex:64] stringByTrimmingCharactersInSet:
+            [NSCharacterSet characterSetWithCharactersInString:@" \t*"]];
+        if ([rest isEqualToString:filename]) return hash;
+    }
+    return nil;
+}
+
+- (void)checkUpdatesManually:(id)sender {
+    [self checkUpdatesSilent:NO];
+}
+
+- (void)checkUpdatesSilent:(BOOL)silent {
+    if (!silent) self.photoStatus.stringValue = @"正在检查新版本…";
+    NSURL *apiURL = [NSURL URLWithString:@"https://api.github.com/repos/LightKing2007/camdeck/releases/latest"];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:apiURL];
+    req.timeoutInterval = 10.0;
+    [req setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
+    [req setValue:[NSString stringWithFormat:@"CamDeck/%s", CAMDECK_VERSION]
+forHTTPHeaderField:@"User-Agent"];
+
+    __weak CameraWindow *weakSelf = self;
+    NSURLSessionDataTask *task = [NSURLSession.sharedSession
+        dataTaskWithRequest:req
+          completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+              dispatch_async(dispatch_get_main_queue(), ^{
+                  CameraWindow *w = weakSelf;
+                  if (!w) return;
+                  if (error || !data) {
+                      if (!silent) {
+                          w.photoStatus.stringValue = @"检查更新失败，请检查网络连接。";
+                      }
+                      return;
+                  }
+                  NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                  if (![json isKindOfClass:[NSDictionary class]]) return;
+                  NSString *tag = [json[@"tag_name"] isKindOfClass:[NSString class]] ? json[@"tag_name"] : @"";
+                  NSString *current = @(CAMDECK_VERSION);
+                  if (!tag.length || !is_newer_version(tag, current)) {
+                      if (!silent) {
+                          w.photoStatus.stringValue =
+                              [NSString stringWithFormat:@"当前已是最新版本（v%@）。", current];
+                          NSAlert *alert = [NSAlert new];
+                          alert.messageText = @"当前已是最新版本";
+                          alert.informativeText =
+                              [NSString stringWithFormat:@"CamDeck v%@ 已是最新版本。", current];
+                          [alert runModal];
+                      }
+                      return;
+                  }
+
+                  NSString *assetName = nil, *assetURL = nil, *checksumURL = nil;
+                  NSArray *assets = [json[@"assets"] isKindOfClass:[NSArray class]] ? json[@"assets"] : @[];
+                  for (NSDictionary *asset in assets) {
+                      if (![asset isKindOfClass:[NSDictionary class]]) continue;
+                      NSString *name = asset[@"name"];
+                      NSString *url = asset[@"browser_download_url"];
+                      if (![name isKindOfClass:[NSString class]] || ![url isKindOfClass:[NSString class]]) continue;
+                      if ([name hasSuffix:@"-macos-universal.zip"]) {
+                          assetName = name;
+                          assetURL = url;
+                      } else if ([name isEqualToString:@"SHA256SUMS.txt"]) {
+                          checksumURL = url;
+                      }
+                  }
+                  if (!assetURL) return;
+
+                  NSString *htmlURL = [json[@"html_url"] isKindOfClass:[NSString class]]
+                                          ? json[@"html_url"]
+                                          : @"https://github.com/LightKing2007/camdeck/releases";
+                  NSString *body = [json[@"body"] isKindOfClass:[NSString class]] ? json[@"body"] : @"";
+                  if (body.length > 400) body = [[body substringToIndex:400] stringByAppendingString:@"…"];
+
+                  NSAlert *alert = [NSAlert new];
+                  alert.messageText = [NSString stringWithFormat:@"发现新版本 CamDeck %@", tag];
+                  alert.informativeText =
+                      [NSString stringWithFormat:@"当前版本 v%@。\n\n%@", current,
+                                                 body.length ? body : @"包含最新稳定性与功能优化。"];
+                  [alert addButtonWithTitle:@"立即下载并更新"];
+                  [alert addButtonWithTitle:@"前往下载页"];
+                  [alert addButtonWithTitle:@"稍后再说"];
+                  NSModalResponse choice = [alert runModal];
+                  if (choice == NSAlertFirstButtonReturn) {
+                      [w downloadAndInstallAsset:assetName
+                                         fromURL:assetURL
+                                     checksumURL:checksumURL
+                                         version:tag];
+                  } else if (choice == NSAlertSecondButtonReturn) {
+                      [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:htmlURL]];
+                  }
+              });
+          }];
+    [task resume];
+}
+
+- (void)downloadAndInstallAsset:(NSString *)assetName
+                        fromURL:(NSString *)assetURL
+                    checksumURL:(NSString *)checksumURL
+                        version:(NSString *)tag {
+    self.photoStatus.stringValue = [NSString stringWithFormat:@"正在下载 %@ 并校验 SHA256…", tag];
+    NSURL *url = [NSURL URLWithString:assetURL];
+    __weak CameraWindow *weakSelf = self;
+
+    NSURLSessionDownloadTask *task = [NSURLSession.sharedSession
+        downloadTaskWithURL:url
+          completionHandler:^(NSURL *location, NSURLResponse *response, NSError *error) {
+              if (error || !location) {
+                  dispatch_async(dispatch_get_main_queue(), ^{
+                      weakSelf.photoStatus.stringValue = @"下载更新失败，请稍后重试。";
+                  });
+                  return;
+              }
+              NSString *stagePath =
+                  [NSTemporaryDirectory() stringByAppendingPathComponent:
+                      [@"camdeck-update-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+              NSURL *stageURL = [NSURL fileURLWithPath:stagePath isDirectory:YES];
+              [NSFileManager.defaultManager createDirectoryAtURL:stageURL
+                                     withIntermediateDirectories:YES
+                                                      attributes:nil
+                                                           error:nil];
+              NSURL *zipURL = [stageURL URLByAppendingPathComponent:assetName];
+              [NSFileManager.defaultManager moveItemAtURL:location toURL:zipURL error:nil];
+
+              // Verify SHA256 against SHA256SUMS.txt if available
+              if (checksumURL.length) {
+                  NSData *sumsData = [NSData dataWithContentsOfURL:[NSURL URLWithString:checksumURL]];
+                  if (sumsData) {
+                      NSString *sumsText = [[NSString alloc] initWithData:sumsData encoding:NSUTF8StringEncoding];
+                      NSString *expected = find_expected_sha256(sumsText ?: @"", assetName);
+                      NSString *actual = sha256_of_file(zipURL);
+                      if (expected.length && ![expected isEqualToString:actual]) {
+                          dispatch_async(dispatch_get_main_queue(), ^{
+                              weakSelf.photoStatus.stringValue = @"安装包 SHA256 校验失败，已中止更新。";
+                          });
+                          return;
+                      }
+                  }
+              }
+
+              // Extract .app via ditto
+              NSTask *unzip = [NSTask new];
+              unzip.executableURL = [NSURL fileURLWithPath:@"/usr/bin/ditto"];
+              unzip.arguments = @[ @"-x", @"-k", zipURL.path, stagePath ];
+              [unzip launchAndReturnError:nil];
+              [unzip waitUntilExit];
+              NSURL *extractedApp = [stageURL URLByAppendingPathComponent:@"CamDeck.app"];
+              if (unzip.terminationStatus != 0 ||
+                  ![NSFileManager.defaultManager fileExistsAtPath:extractedApp.path]) {
+                  dispatch_async(dispatch_get_main_queue(), ^{
+                      weakSelf.photoStatus.stringValue = @"解压更新包失败。";
+                  });
+                  return;
+              }
+
+              NSString *currentBundle = NSBundle.mainBundle.bundlePath;
+              NSString *parentDir = currentBundle.stringByDeletingLastPathComponent;
+              BOOL canReplace = [currentBundle hasSuffix:@".app"] &&
+                                [NSFileManager.defaultManager isWritableFileAtPath:parentDir];
+              dispatch_async(dispatch_get_main_queue(), ^{
+                  if (!canReplace) {
+                      weakSelf.photoStatus.stringValue = @"已下载新版 CamDeck.app，请在访达中拖入「应用程序」。";
+                      [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[ extractedApp ]];
+                      return;
+                  }
+                  NSString *script =
+                      @"pid=$1; src=$2; dst=$3; stage=$4; "
+                       "while kill -0 \"$pid\" 2>/dev/null; do sleep 0.2; done; "
+                       "rm -rf \"$dst\" && mv \"$src\" \"$dst\" && "
+                       "xattr -dr com.apple.quarantine \"$dst\" 2>/dev/null; "
+                       "open \"$dst\"; rm -rf \"$stage\"";
+                  NSTask *swap = [NSTask new];
+                  swap.executableURL = [NSURL fileURLWithPath:@"/bin/sh"];
+                  swap.arguments = @[
+                      @"-c", script, @"camdeck-updater",
+                      [NSString stringWithFormat:@"%d", getpid()],
+                      extractedApp.path, currentBundle, stagePath
+                  ];
+                  [swap launchAndReturnError:nil];
+                  [NSApp terminate:nil];
+              });
+          }];
+    [task resume];
 }
 @end
 
