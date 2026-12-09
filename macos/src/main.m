@@ -1752,11 +1752,16 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
 
     self.presetMenu = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
     NSButton *savePresetBtn = button(@"保存预设…", self, @selector(savePreset:));
+    NSButton *exportPresetBtn = button(@"导出…", self, @selector(exportPresets:));
+    NSButton *importPresetBtn = button(@"导入…", self, @selector(importPresets:));
     NSButton *applyPresetBtn = button(@"加载", self, @selector(applyPreset:));
     NSButton *delPresetBtn = button(@"删除", self, @selector(deletePreset:));
     NSStackView *presetRow =
         [NSStackView stackViewWithViews:@[ self.presetMenu, applyPresetBtn, delPresetBtn ]];
     presetRow.spacing = 4;
+    NSStackView *presetActionRow =
+        [NSStackView stackViewWithViews:@[ savePresetBtn, exportPresetBtn, importPresetBtn ]];
+    presetActionRow.spacing = 6;
 
     self.controlsStack = [NSStackView new];
     self.controlsStack.orientation = NSUserInterfaceLayoutOrientationVertical;
@@ -1797,7 +1802,7 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
         dirRow, labelRow, self.labelCountStatus, fmtDelayRow, orientRow,
         self.stabilizeCheck, self.autoTriggerCheck, captureRow, batchRow, self.photoStatus,
         section_header(@"UVC 硬件参数与预设"),
-        hwBtns, presetRow, savePresetBtn, controlsScroll, self.parameterStatus
+        hwBtns, presetRow, presetActionRow, controlsScroll, self.parameterStatus
     ]];
     sidebar.orientation = NSUserInterfaceLayoutOrientationVertical;
     sidebar.alignment = NSLayoutAttributeLeading;
@@ -2689,6 +2694,123 @@ typedef enum { PhotoIdle, PhotoSingle, PhotoMultiple, PhotoStopping } PhotoOpera
     save_presets(presets);
     [self reloadPresetsMenu];
     self.parameterStatus.stringValue = [NSString stringWithFormat:@"已删除预设「%@」。", name];
+}
+
+static NSDictionary *normalize_imported_preset(NSDictionary *raw) {
+    NSMutableDictionary *out = [raw mutableCopy];
+    // Map Windows format_key ("jpg95"/"jpg98"/"png") -> macOS index (0/1/2)
+    if (!out[@"format"] && [out[@"format_key"] isKindOfClass:[NSString class]]) {
+        NSString *fk = out[@"format_key"];
+        if ([fk isEqualToString:@"jpg98"]) out[@"format"] = @1;
+        else if ([fk isEqualToString:@"png"]) out[@"format"] = @2;
+        else out[@"format"] = @0;
+    }
+    // Map Windows overlay label -> macOS index (0..3)
+    if ([out[@"overlay"] isKindOfClass:[NSString class]]) {
+        NSArray *names = @[ @"无", @"中心十字", @"九宫格", @"1:1 方框" ];
+        NSUInteger idx = [names indexOfObject:out[@"overlay"]];
+        out[@"overlay"] = @(idx == NSNotFound ? 1 : (NSInteger)idx);
+    }
+    // Map Windows rotation string ("0°"/"90°"/"180°"/"270°") or degrees -> index (0..3)
+    id rot = out[@"rotation"];
+    if ([rot isKindOfClass:[NSString class]]) {
+        NSInteger deg = [rot integerValue];
+        out[@"rotation"] = @((deg / 90) % 4);
+    } else if ([rot isKindOfClass:[NSNumber class]] && [rot integerValue] >= 90) {
+        out[@"rotation"] = @(([rot integerValue] / 90) % 4);
+    }
+    if (!out[@"flipH"] && out[@"flip_h"]) out[@"flipH"] = out[@"flip_h"];
+    if (!out[@"flipV"] && out[@"flip_v"]) out[@"flipV"] = out[@"flip_v"];
+    if (!out[@"directory"] && [out[@"single_folder"] isKindOfClass:[NSString class]]) {
+        out[@"directory"] = out[@"single_folder"];
+    }
+    if ([out[@"delay"] isKindOfClass:[NSString class]]) {
+        out[@"delay"] = @([out[@"delay"] integerValue]);
+    }
+    return out;
+}
+
+- (void)exportPresets:(id)sender {
+    NSDictionary *presets = load_presets();
+    if (!presets.count) {
+        self.parameterStatus.stringValue = @"当前没有可导出的预设，请先保存预设。";
+        return;
+    }
+    NSSavePanel *panel = [NSSavePanel savePanel];
+    panel.title = @"导出预设";
+    panel.nameFieldStringValue = @"camdeck-presets.json";
+    panel.canCreateDirectories = YES;
+    [panel beginSheetModalForWindow:self.window
+                  completionHandler:^(NSModalResponse response) {
+                      if (response != NSModalResponseOK || !panel.URL) return;
+                      NSDateFormatter *iso = [NSDateFormatter new];
+                      iso.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+                      iso.dateFormat = @"yyyy-MM-dd'T'HH:mm:ss";
+                      NSDictionary *envelope = @{
+                          @"schema" : @"camdeck-presets-v1",
+                          @"exported_at" : [iso stringFromDate:[NSDate date]],
+                          @"presets" : presets,
+                      };
+                      NSError *error = nil;
+                      NSData *data =
+                          [NSJSONSerialization dataWithJSONObject:envelope
+                                                          options:NSJSONWritingPrettyPrinted
+                                                            error:&error];
+                      if (!data || ![data writeToURL:panel.URL options:NSDataWritingAtomic error:&error]) {
+                          self.parameterStatus.stringValue =
+                              [@"导出预设失败：" stringByAppendingString:error.localizedDescription ?: @"未知错误"];
+                          return;
+                      }
+                      self.parameterStatus.stringValue =
+                          [NSString stringWithFormat:@"已导出 %lu 个预设至 %@。",
+                                                     (unsigned long)presets.count,
+                                                     panel.URL.lastPathComponent];
+                  }];
+}
+
+- (void)importPresets:(id)sender {
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.title = @"导入预设";
+    panel.canChooseFiles = YES;
+    panel.canChooseDirectories = NO;
+    panel.allowsMultipleSelection = NO;
+    [panel beginSheetModalForWindow:self.window
+                  completionHandler:^(NSModalResponse response) {
+                      if (response != NSModalResponseOK || !panel.URL) return;
+                      NSError *error = nil;
+                      NSData *data = [NSData dataWithContentsOfURL:panel.URL options:0 error:&error];
+                      id obj = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:&error] : nil;
+                      if (![obj isKindOfClass:[NSDictionary class]]) {
+                          self.parameterStatus.stringValue = @"预设文件格式无效。";
+                          return;
+                      }
+                      NSDictionary *rootDict = (NSDictionary *)obj;
+                      NSDictionary *incoming =
+                          [rootDict[@"schema"] isEqual:@"camdeck-presets-v1"] ? rootDict[@"presets"] : rootDict;
+                      if (![incoming isKindOfClass:[NSDictionary class]]) {
+                          self.parameterStatus.stringValue = @"预设文件缺少有效的 presets 数据。";
+                          return;
+                      }
+                      NSMutableDictionary *existing = load_presets();
+                      NSUInteger imported = 0;
+                      for (id key in incoming) {
+                          if (![key isKindOfClass:[NSString class]]) continue;
+                          NSString *name = [key stringByTrimmingCharactersInSet:
+                              NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                          id val = incoming[key];
+                          if (!name.length || ![val isKindOfClass:[NSDictionary class]]) continue;
+                          existing[name] = normalize_imported_preset((NSDictionary *)val);
+                          imported++;
+                      }
+                      if (imported) {
+                          save_presets(existing);
+                          [self reloadPresetsMenu];
+                          self.parameterStatus.stringValue =
+                              [NSString stringWithFormat:@"已导入 %lu 个预设。", (unsigned long)imported];
+                      } else {
+                          self.parameterStatus.stringValue = @"文件中未找到有效预设。";
+                      }
+                  }];
 }
 
 // ============================================================================

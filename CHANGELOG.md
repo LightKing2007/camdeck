@@ -2,6 +2,11 @@
 
 All notable changes to **CamDeck** will be documented in this file.
 
+## [1.6.0] - 2026-12-09
+
+### Added
+- **Cross-Platform Preset Export & Import (macOS & Windows)**: Added one-click JSON export (`camdeck-presets-v1`) and merge-import dialogs with automatic field normalization so presets transfer cleanly between macOS and Windows machines.
+
 ## [1.5.0] - 2026-12-09
 
 ### Added

@@ -656,10 +656,15 @@ class CameraWindow:
         self.preset_menu.pack(side="left", fill="x", expand=True)
 
         preset_btns = ttk.Frame(hw_frame)
-        preset_btns.pack(fill="x")
+        preset_btns.pack(fill="x", pady=(0, 4))
         ttk.Button(preset_btns, text="保存预设…", command=self.save_preset).pack(side="left", expand=True, fill="x", padx=(0, 3))
         ttk.Button(preset_btns, text="加载", command=self.apply_preset).pack(side="left", expand=True, fill="x", padx=3)
         ttk.Button(preset_btns, text="删除", command=self.delete_preset).pack(side="left", expand=True, fill="x", padx=(3, 0))
+
+        preset_io = ttk.Frame(hw_frame)
+        preset_io.pack(fill="x")
+        ttk.Button(preset_io, text="导出预设…", command=self.export_presets).pack(side="left", expand=True, fill="x", padx=(0, 3))
+        ttk.Button(preset_io, text="导入预设…", command=self.import_presets).pack(side="left", expand=True, fill="x", padx=(3, 0))
 
         status_box = ttk.Frame(sidebar, height=44)
         status_box.pack(fill="x", pady=(4, 0))
@@ -1389,6 +1394,44 @@ class CameraWindow:
         self.store.delete_preset(name)
         self.reload_presets_menu()
         self.photo_status.set(f"已删除预设「{name}」。")
+
+    def export_presets(self) -> None:
+        from tkinter import filedialog
+
+        if not self.store.load_presets():
+            self.photo_status.set("当前没有可导出的预设，请先保存预设。")
+            return
+        selected = filedialog.asksaveasfilename(
+            parent=self.root,
+            title="导出预设",
+            defaultextension=".json",
+            initialfile="camdeck-presets.json",
+            filetypes=[("CamDeck 预设文件", "*.json"), ("所有文件", "*.*")],
+        )
+        if not selected:
+            return
+        try:
+            count = self.store.export_presets(Path(selected))
+            self.photo_status.set(f"已导出 {count} 个预设至 {Path(selected).name}。")
+        except OSError as error:
+            self.photo_status.set(f"导出预设失败：{error}")
+
+    def import_presets(self) -> None:
+        from tkinter import filedialog
+
+        selected = filedialog.askopenfilename(
+            parent=self.root,
+            title="导入预设",
+            filetypes=[("CamDeck 预设文件", "*.json"), ("所有文件", "*.*")],
+        )
+        if not selected:
+            return
+        try:
+            count = self.store.import_presets(Path(selected))
+            self.reload_presets_menu()
+            self.photo_status.set(f"已导入 {count} 个预设。" if count else "文件中未找到有效预设。")
+        except (OSError, ValueError) as error:
+            self.photo_status.set(f"导入预设失败：{error}")
 
     def save_current_config(self) -> None:
         try:

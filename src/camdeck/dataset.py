@@ -328,3 +328,78 @@ class PresetStore:
             self.presets_path.write_text(
                 json.dumps(presets, ensure_ascii=False, indent=2), encoding="utf-8"
             )
+
+    def export_presets(self, destination: Path) -> int:
+        """Export all saved presets to a cross-platform JSON file; returns exported count."""
+        presets = self.load_presets()
+        envelope = {
+            "schema": "camdeck-presets-v1",
+            "exported_at": datetime.now().isoformat(timespec="seconds"),
+            "presets": presets,
+        }
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(
+            json.dumps(envelope, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        return len(presets)
+
+    def import_presets(self, source: Path) -> int:
+        """Import and merge presets from a CamDeck JSON file; returns imported count."""
+        raw = json.loads(source.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("预设文件格式无效。")
+        incoming = raw.get("presets") if raw.get("schema") == "camdeck-presets-v1" else raw
+        if not isinstance(incoming, dict):
+            raise ValueError("预设文件缺少有效的 presets 字段。")
+
+        presets = self.load_presets()
+        imported = 0
+        for name, payload in incoming.items():
+            if not isinstance(name, str) or not name.strip() or not isinstance(payload, dict):
+                continue
+            presets[name.strip()] = normalize_preset_payload(payload)
+            imported += 1
+        if imported:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            self.presets_path.write_text(
+                json.dumps(presets, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        return imported
+
+
+def normalize_preset_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Normalize preset fields so macOS and Windows exports interoperate cleanly."""
+    normalized = dict(payload)
+
+    # Format: macOS index (0/1/2) <-> Windows key ("jpg95"/"jpg98"/"png")
+    if "format_key" not in normalized and isinstance(normalized.get("format"), int):
+        idx_map = {0: "jpg95", 1: "jpg98", 2: "png"}
+        normalized["format_key"] = idx_map.get(normalized["format"], "jpg95")
+
+    # Overlay: macOS index (0..3) <-> label
+    if isinstance(normalized.get("overlay"), int):
+        overlay_map = {0: "无", 1: "中心十字", 2: "九宫格", 3: "1:1 方框"}
+        normalized["overlay"] = overlay_map.get(normalized["overlay"], "中心十字")
+
+    # Rotation: macOS index (0..3) or degrees int (0/90/180/270) <-> "0°"/"90°"/"180°"/"270°"
+    rot = normalized.get("rotation")
+    if isinstance(rot, int):
+        if rot in (0, 1, 2, 3):
+            normalized["rotation"] = f"{rot * 90}°"
+        elif rot in (90, 180, 270):
+            normalized["rotation"] = f"{rot}°"
+
+    # Flip: macOS flipH/flipV <-> Windows flip_h/flip_v
+    if "flip_h" not in normalized and "flipH" in normalized:
+        normalized["flip_h"] = bool(normalized["flipH"])
+    if "flip_v" not in normalized and "flipV" in normalized:
+        normalized["flip_v"] = bool(normalized["flipV"])
+
+    # Directory: macOS directory <-> Windows single_folder
+    if "single_folder" not in normalized and isinstance(normalized.get("directory"), str):
+        normalized["single_folder"] = normalized["directory"]
+
+    if "delay" in normalized:
+        normalized["delay"] = str(normalized["delay"])
+
+    return normalized

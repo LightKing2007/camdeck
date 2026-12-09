@@ -110,6 +110,30 @@ class TestDatasetEngine(unittest.TestCase):
 
             store.save_preset("白底环形灯", {"format_key": "png", "delay": "1"})
             self.assertIn("白底环形灯", store.load_presets())
+
+            export_file = Path(tmp) / "exported.json"
+            self.assertEqual(store.export_presets(export_file), 1)
+
+            other_store = PresetStore(Path(tmp) / "other")
+            self.assertEqual(other_store.import_presets(export_file), 1)
+            self.assertEqual(other_store.load_presets()["白底环形灯"]["format_key"], "png")
+
+            # Cross-platform import from macOS-style preset schema
+            mac_export = Path(tmp) / "mac_presets.json"
+            mac_export.write_text(
+                '{"schema":"camdeck-presets-v1","presets":{"Mac工位":'
+                '{"format":2,"overlay":3,"rotation":1,"flipH":true,"flipV":false,"delay":2,'
+                '"uvc":{"exposure_mode":1,"gain":8}}}}',
+                encoding="utf-8",
+            )
+            self.assertEqual(other_store.import_presets(mac_export), 1)
+            imported = other_store.load_presets()["Mac工位"]
+            self.assertEqual(imported["format_key"], "png")
+            self.assertEqual(imported["overlay"], "1:1 方框")
+            self.assertEqual(imported["rotation"], "90°")
+            self.assertTrue(imported["flip_h"])
+            self.assertEqual(imported["uvc"]["gain"], 8)
+
             store.delete_preset("白底环形灯")
             self.assertNotIn("白底环形灯", store.load_presets())
 
