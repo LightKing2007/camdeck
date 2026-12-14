@@ -4,18 +4,22 @@ from __future__ import annotations
 
 import io
 import unittest
+from unittest.mock import patch
 
 from camdeck.windows import (
     Camera,
     Format,
+    camera_formats,
     camera_rates,
     choose_camera,
     fps_text,
+    output_size_text,
     parse_cameras,
     parse_formats,
     read_pixels,
     size_text,
     supports_rate,
+    video_command,
 )
 
 SAMPLE_DSHOW_DEVICES = """\
@@ -66,6 +70,37 @@ class TestWindowsParsing(unittest.TestCase):
         self.assertEqual([fmt.size for fmt in formats], [(640, 480), (1600, 1200), (1920, 1080)])
         self.assertEqual(camera_rates(formats, (1600, 1200)), [5.0, 15, 24, 25, 30.0])
         self.assertEqual(camera_rates(formats, (1920, 1080)), [15.0, 24, 25, 30, 50, 60.0])
+
+    def test_scaled_output_uses_larger_four_by_three_capture_mode(self) -> None:
+        camera = Camera("USB Video Device", "usb-camera")
+        report = SAMPLE_DSHOW_OPTIONS.replace("1600x1200", "2048x1536")
+        with patch("camdeck.windows.probe", return_value=report):
+            formats = camera_formats(camera)
+
+        size = (1600, 1200)
+        scaled = [fmt for fmt in formats if fmt.size == size]
+        self.assertEqual(scaled, [Format(size, 5, 30, "-c:v", "mjpeg", (2048, 1536))])
+        self.assertEqual(camera_rates(formats, size), [5, 15, 24, 25, 30])
+        self.assertEqual(output_size_text(formats, size), "1600x1200 （缩放输出）")
+        with patch("camdeck.windows.ffmpeg_command", side_effect=lambda *args: list(args)):
+            command = video_command(camera, scaled[0], 30, False)
+        self.assertEqual(command[command.index("-video_size") + 1], "2048x1536")
+        self.assertGreater(command.index("-vf"), command.index("-i"))
+        self.assertIn("scale=1600:1200:flags=lanczos,setsar=1", command)
+
+    def test_native_output_takes_precedence_and_smaller_inputs_are_not_upscaled(self) -> None:
+        camera = Camera("USB Video Device", "usb-camera")
+        report = SAMPLE_DSHOW_OPTIONS + SAMPLE_DSHOW_OPTIONS.replace("1600x1200", "2048x1536")
+        with patch("camdeck.windows.probe", return_value=report):
+            formats = camera_formats(camera)
+        self.assertEqual([fmt for fmt in formats if fmt.size == (1600, 1200)], [
+            Format((1600, 1200), 5, 30, "-c:v", "mjpeg")
+        ])
+
+        report = SAMPLE_DSHOW_OPTIONS.replace("1600x1200", "1280x960")
+        with patch("camdeck.windows.probe", return_value=report):
+            formats = camera_formats(camera)
+        self.assertNotIn((1600, 1200), {fmt.size for fmt in formats})
 
     def test_supports_rate_tolerance(self) -> None:
         fmt = Format((1920, 1080), 15.0, 30.0, "-c:v", "mjpeg")
