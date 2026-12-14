@@ -77,6 +77,7 @@ class Format:
     max_fps: float
     option: str
     encoding: str
+    source_size: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -214,11 +215,28 @@ def camera_formats(camera: Camera) -> list[Format]:
     formats = parse_formats(report)
     if not formats:
         raise RuntimeError(f"无法读取 {camera.name} 的采集档位。请检查摄像头权限和占用情况。")
+    if any(fmt.size == PREFERRED_SIZE for fmt in formats):
+        return formats
+
+    width, height = PREFERRED_SIZE
+    scaled = [
+        Format(PREFERRED_SIZE, fmt.min_fps, fmt.max_fps, fmt.option, fmt.encoding, fmt.size)
+        for fmt in formats
+        if fmt.size[0] > width and fmt.size[0] * height == fmt.size[1] * width
+    ]
+    formats.extend(scaled)
     return formats
 
 
 def size_text(size: tuple[int, int]) -> str:
     return f"{size[0]}x{size[1]}"
+
+
+def output_size_text(formats: list[Format], size: tuple[int, int]) -> str:
+    label = size_text(size)
+    if any(fmt.size == size and fmt.source_size is not None for fmt in formats):
+        label += " （缩放输出）"
+    return label
 
 
 def fps_text(fps: float) -> str:
@@ -241,13 +259,14 @@ def camera_rates(formats: list[Format], size: tuple[int, int]) -> list[float]:
 
 def video_command(camera: Camera, fmt: Format, fps: float, settings: bool) -> list[str]:
     dialog = ("-show_video_device_dialog", "true") if settings else ()
+    scale = ("-vf", f"scale={fmt.size[0]}:{fmt.size[1]}:flags=lanczos,setsar=1") if fmt.source_size else ()
     return ffmpeg_command(
         "-loglevel",
         "error",
         *DIRECTSHOW,
         *dialog,
         "-video_size",
-        size_text(fmt.size),
+        size_text(fmt.source_size or fmt.size),
         "-framerate",
         fps_text(fps),
         fmt.option,
@@ -258,6 +277,7 @@ def video_command(camera: Camera, fmt: Format, fps: float, settings: bool) -> li
         "-map",
         "0:v:0",
         "-an",
+        *scale,
         "-noautoscale",
         "-fps_mode",
         "passthrough",
@@ -529,7 +549,7 @@ class CameraWindow:
         toolbar = ttk.Frame(body)
         toolbar.pack(fill="x", pady=(0, 8))
         self.device_menu = self.menu(toolbar, "摄像头", 24, self.load_modes)
-        self.size_menu = self.menu(toolbar, "分辨率", 11, self.update_rates)
+        self.size_menu = self.menu(toolbar, "分辨率", 20, self.update_rates)
         self.rate_menu = self.menu(toolbar, "帧率", 7, self.start_preview)
         self.refresh_button = ttk.Button(toolbar, text="刷新设备", command=self.refresh)
         self.refresh_button.pack(side="left", padx=(0, 10))
@@ -978,13 +998,14 @@ class CameraWindow:
     def show_modes(self, formats: list[Format]) -> None:
         self.formats = formats
         sizes = sorted({fmt.size for fmt in formats})
-        default = next((size for size in (PREFERRED_SIZE, (1920, 1080)) if size in sizes), sizes[-1])
-        self.size_menu["values"] = [size_text(size) for size in sizes]
-        self.size_menu.set(size_text(default))
+        native_sizes = {fmt.size for fmt in formats if fmt.source_size is None}
+        default = next((size for size in (PREFERRED_SIZE, (1920, 1080)) if size in native_sizes), max(native_sizes))
+        self.size_menu["values"] = [output_size_text(formats, size) for size in sizes]
+        self.size_menu.current(sizes.index(default))
         self.update_rates()
 
     def selected_size(self) -> tuple[int, int]:
-        width, height = self.size_menu.get().split("x")
+        width, height = self.size_menu.get().partition(" ")[0].split("x")
         return int(width), int(height)
 
     def update_rates(self) -> None:
@@ -1392,7 +1413,7 @@ class CameraWindow:
         name = name.strip()
         payload = {
             "uvc": {c.key: c.current for c in self.hw_controls},
-            "size": self.size_menu.get(),
+            "size": self.size_menu.get().partition(" ")[0],
             "rate": self.rate_menu.get(),
             "format_key": self._current_format_key(),
             "stabilize": self.stabilize_var.get(),
@@ -1436,8 +1457,12 @@ class CameraWindow:
         folder = preset.get("single_folder", "")
         if folder and Path(folder).is_dir():
             self.single_folder = self.last_folder = Path(folder)
-        if preset.get("size") in self.size_menu["values"]:
-            self.size_menu.set(preset["size"])
+        size_label = next(
+            (label for label in self.size_menu["values"] if label.partition(" ")[0] == preset.get("size")),
+            None,
+        )
+        if size_label is not None:
+            self.size_menu.set(size_label)
             self.update_rates()
             if preset.get("rate") in self.rate_menu["values"]:
                 self.rate_menu.set(preset["rate"])
@@ -1805,7 +1830,7 @@ def run(args) -> int:
                     continue
                 for size in sorted({fmt.size for fmt in formats}):
                     rates = ", ".join(map(fps_text, camera_rates(formats, size)))
-                    print(f"  {size_text(size):>11}  {rates} fps")
+                    print(f"  {output_size_text(formats, size):>11}  {rates} fps")
                 for control in read_controls(camera.name, camera.identifier):
                     if control.choices:
                         description = "、".join(control.choices[k] for k in sorted(control.choices))
